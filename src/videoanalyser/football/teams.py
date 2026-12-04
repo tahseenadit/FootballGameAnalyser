@@ -1,0 +1,129 @@
+"""Assign players to teams by jersey colour (k-means).
+
+Torso pixels are taken from each player box, grass-green pixels are removed, and
+the median colour is the player's jersey colour. After ``warmup`` samples three
+clusters are fitted; the two largest are the teams. Colours in the small third
+cluster or far from both teams (referees, often goalkeepers) get ``None``. Per track, the team is a running majority vote, so a
+single bad crop does not flip a player.
+"""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+
+import numpy as np
+from PIL import Image
+
+from .types import Detection
+
+
+def jersey_color(image: Image.Image, det: Detection) -> np.ndarray | None:
+    x1, y1, x2, y2 = det.bbox
+    w, h = x2 - x1, y2 - y1
+    if w < 4 or h < 8:
+        return None
+    # Torso: 15-50% of height, middle 60% of width (avoids shorts, arms, background).
+    box = (int(x1 + 0.2 * w), int(y1 + 0.15 * h), int(x2 - 0.2 * w), int(y1 + 0.5 * h))
+    crop = np.asarray(image.crop(box).convert("RGB"), dtype=np.float32).reshape(-1, 3)
+    if crop.size == 0:
+        return None
+    hsv = np.asarray(image.crop(box).convert("HSV"), dtype=np.float32).reshape(-1, 3)
+    hue_deg = hsv[:, 0] * 360 / 255
+    grass = (hue_deg > 70) & (hue_deg < 170) & (hsv[:, 1] > 60) & (hsv[:, 2] > 40)
+    keep = crop[~grass]
+    if len(keep) < 0.2 * len(crop):
+        keep = crop
+    return np.median(keep, axis=0)
+
+
+def kmeans(x: np.ndarray, k: int = 2, iters: int = 50, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    centers = [x[rng.integers(len(x))]]
+    for _ in range(1, k):  # k-means++ init
+        d = np.min([((x - c) ** 2).sum(1) for c in centers], axis=0)
+        centers.append(x[rng.choice(len(x), p=d / d.sum())] if d.sum() > 0 else x[rng.integers(len(x))])
+    c = np.array(centers)
+    for _ in range(iters):
+        labels = ((x[:, None, :] - c[None]) ** 2).sum(-1).argmin(1)
+        new = np.array([x[labels == i].mean(0) if (labels == i).any() else c[i] for i in range(k)])
+        if np.allclose(new, c):
+            break
+        c = new
+    return c, labels
+
+
+class TeamClassifier:
+    def __init__(self, warmup: int = 60, outlier_factor: float = 3.0, team_names: tuple[str, str] = ("A", "B")):
+        self.warmup = warmup
+        self.outlier_factor = outlier_factor
+        self.team_names = team_names
+        self.centers: np.ndarray | None = None
+        self.max_dist: float = float("inf")
+        self.other_center: np.ndarray | None = None
+        self._samples: list[np.ndarray] = []
+        self._votes: dict[int, Counter] = defaultdict(Counter)
+
+    @property
+    def fitted(self) -> bool:
+        return self.centers is not None
+
+    def fit(self, colors: np.ndarray) -> None:
+        """Fit 3 clusters: the two biggest are the teams, the smallest is referees/keepers.
+
+        If the third cluster sits close to a team (no referee in the samples, so
+        k-means split a team), it is merged into that team instead.
+        """
+        x = np.asarray(colors, dtype=np.float32)
+        centers, labels = kmeans(x, 3)
+        order = np.argsort([-(labels == i).sum() for i in range(3)])
+        a, b, other = order
+        sep = float(np.linalg.norm(centers[a] - centers[b]))
+        d_other = np.linalg.norm(centers[[a, b]] - centers[other], axis=1)
+        if d_other.min() < 0.35 * sep:
+            labels = np.where(labels == other, (a, b)[int(d_other.argmin())], labels)
+            other_center = None
+        else:
+            other_center = centers[other]
+        team_centers = np.array([x[labels == a].mean(0), x[labels == b].mean(0)])
+        team_pts = np.concatenate([x[labels == a] - team_centers[0], x[labels == b] - team_centers[1]])
+        spread = float(np.percentile(np.linalg.norm(team_pts, axis=1), 90)) if len(team_pts) else 0.0
+        self.max_dist = min(max(spread * self.outlier_factor, 25.0), 0.5 * sep) if sep > 0 else 25.0
+        # Stable naming: team A is the darker kit.
+        if team_centers[0].sum() > team_centers[1].sum():
+            team_centers = team_centers[::-1].copy()
+        self.centers = team_centers
+        self.other_center = other_center
+
+    def predict_color(self, color: np.ndarray) -> str | None:
+        if self.centers is None:
+            return None
+        d = np.linalg.norm(self.centers - color, axis=1)
+        i = int(d.argmin())
+        if self.other_center is not None and np.linalg.norm(self.other_center - color) < d[i]:
+            return None
+        return self.team_names[i] if d[i] <= self.max_dist else None
+
+    def assign(self, image: Image.Image, players: list[Detection]) -> dict[int, str | None]:
+        """Return team per detection index (and update per-track votes)."""
+        out: dict[int, str | None] = {}
+        colors = {i: jersey_color(image, d) for i, d in enumerate(players)}
+        if not self.fitted:
+            self._samples.extend(c for c in colors.values() if c is not None)
+            if len(self._samples) >= self.warmup:
+                self.fit(np.array(self._samples))
+                self._samples.clear()
+            else:
+                return {i: None for i in colors}
+        for i, d in enumerate(players):
+            c = colors[i]
+            team = self.predict_color(c) if c is not None else None
+            if d.track_id is not None:
+                self._votes[d.track_id][team] += 1
+                team = self._votes[d.track_id].most_common(1)[0][0]
+            out[i] = team
+        return out
+
+    def team_color(self, team: str | None) -> tuple[int, int, int]:
+        if team is None or self.centers is None:
+            return (255, 255, 0)
+        return tuple(int(v) for v in self.centers[self.team_names.index(team)])
