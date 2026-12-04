@@ -88,7 +88,13 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
     @app.websocket("/ws")
     async def ws(socket: WebSocket) -> None:
         await socket.accept()
-        detector = await asyncio.to_thread(detector_factory)  # one tracker state per viewer
+        try:
+            detector = await asyncio.to_thread(detector_factory)  # one tracker state per viewer
+        except Exception as e:
+            log.error("could not start the detector: %r", e)
+            await socket.send_json({"type": "error", "fatal": True, "message": f"Could not start the detector: {e}"})
+            await socket.close()
+            return
         analyzer = FootballAnalyzer(cfg)
         queue: DropOldestQueue[tuple[bytes, float]] = DropOldestQueue(1)
         received = 0
@@ -106,7 +112,7 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
                     r = analyzer.process(frame, dets)
                 except Exception as e:  # a bad frame must not kill the session
                     log.warning("frame failed: %r", e)
-                    await socket.send_json({"type": "error", "message": str(e)})
+                    await socket.send_json({"type": "error", "fatal": False, "message": str(e)})
                     continue
                 processed += 1
                 for ev in r.events:
@@ -136,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--weights", default="yolo11n.pt", help="YOLO weights; use a GPU for bigger models")
     p.add_argument("--imgsz", type=int, default=960)
-    p.add_argument("--device", default=None)
+    p.add_argument("--device", default="auto", help="auto (default), cpu, mps (Apple Silicon) or a CUDA id like 0")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     for f, v in vars(EventThresholds()).items():

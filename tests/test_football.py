@@ -154,3 +154,18 @@ def test_team_fit_without_referee_keeps_both_teams_whole():
     tc.fit(np.concatenate([red, blue]))
     assert tc.other_center is None
     assert {tc.predict_color(c) for c in red} == {"A"} and {tc.predict_color(c) for c in blue} == {"B"}
+
+
+def test_resolve_device_falls_back_when_hardware_missing():
+    from videoanalyser.football.detector import resolve_device
+
+    none = {"cuda": False, "mps": False}
+    mac = {"cuda": False, "mps": True}
+    gpu = {"cuda": True, "mps": False}
+    assert resolve_device(None, none) == "cpu"
+    assert resolve_device("auto", mac) == "mps"
+    assert resolve_device(None, gpu) == "0"
+    assert resolve_device("0", none) == "cpu"  # the reported crash: device=0 without CUDA
+    assert resolve_device("cuda:0", mac) == "mps"
+    assert resolve_device("mps", none) == "cpu"
+    assert resolve_device("0", gpu) == "0" and resolve_device("cpu", gpu) == "cpu"

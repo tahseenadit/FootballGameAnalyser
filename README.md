@@ -113,7 +113,7 @@ Play a match in any tab (or a window/app), share it with the analyser page, and 
 
 ```bash
 pip install -e '.[live]'
-videoanalyser-live                       # yolo11n on CPU; add --weights yolo11m.pt --device 0 on a GPU
+videoanalyser-live                       # picks CUDA, then Apple mps, then CPU; bigger model: --weights yolo11m.pt
 # open http://localhost:8000 in Chrome or Edge -> "Share a tab" -> pick the match tab
 ```
 

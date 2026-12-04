@@ -23,7 +23,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--width", type=int, default=1280)
     p.add_argument("--realtime", action="store_true", help="live mode: drop stale frames to stay current")
     p.add_argument("--max-frames", type=int, default=None)
-    p.add_argument("--device", default=None)
+    p.add_argument("--device", default="auto", help="auto (default), cpu, mps (Apple Silicon) or a CUDA id like 0")
     p.add_argument("--out-video", help="write annotated video (mp4)")
     p.add_argument("--out-vtt", help="write events as WebVTT captions for a web player")
     p.add_argument("--out-json", help="write events as JSON")

@@ -52,3 +52,12 @@ def test_bad_frame_reports_error_and_session_continues():
         assert ws.receive_json()["type"] == "error"
         ws.send_bytes(message(0.1))
         assert ws.receive_json()["type"] == "result"
+
+
+def test_detector_start_failure_is_reported_to_the_page():
+    def broken():
+        raise ValueError("Invalid CUDA 'device=0' requested")
+
+    with TestClient(create_app(broken)).websocket_connect("/ws") as ws:
+        r = ws.receive_json()
+    assert r["type"] == "error" and r["fatal"] and "CUDA" in r["message"]
