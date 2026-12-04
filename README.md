@@ -64,3 +64,45 @@ python experiments/measure_visual_tokens.py server --model Qwen/Qwen2-VL-2B-Inst
 It reports, per resolution: the estimate, the measured tokens (`with image − text only`), their ratio, how many frames fit in `--budget`, the resolution the model actually used (when the processor reports it), and in server mode p50 latency and frames/s. If every resolution gives the same count, the model resizes to a fixed size and downscaling will not free budget for more frames.
 
 Expect, for example, Qwen2-VL's 2×2 patch merge to make the measured count about ¼ of the plain `H·W/14²` estimate; use `--merge 2` to fold that into the estimate column.
+
+## Football: passes, dribbles and interceptions
+
+`videoanalyser.football` reuses the sampler and drop-oldest queue, replaces the VLM step with an object detector + tracker, and turns positions into events with a possession state machine.
+
+```
+video ─► FrameSampler (10 FPS, 1280 px) ─► DropOldestQueue ─► YOLO + ByteTrack ─► FootballAnalyzer ─► events
+                                                                                   ├ TeamClassifier   (jersey colour)
+                                                                                   ├ GroundMapper     (px -> metres)
+                                                                                   ├ BallTracker      (gaps, speed)
+                                                                                   └ PossessionDetector
+```
+
+| Event | Rule (defaults, all configurable) |
+|---|---|
+| **Dribble** | A player holds the ball (within 1.5 m of their feet) and carries it at least 3 m. |
+| **Pass** | Possession moves to a teammate, and the ball moved at ≥ 4 m/s or travelled ≥ 4 m. |
+| **Interception** | Possession moves to an opponent who keeps it ≥ 0.6 s (shorter touches are deflections). |
+
+Why rules and not an LLM for the labels: once positions exist, these are a few distance/time thresholds that run in microseconds and are deterministic. An LLM adds about a second per call and can disagree with itself. It is still available on top, for commentary (`--commentary`), and it never decides the label.
+
+- **Teams**: torso crop → grass pixels removed → median colour → k-means with 3 clusters. The two biggest clusters are the teams; the small one (referees, keepers) and far-off colours get no team. Per-track majority vote stabilises it.
+- **Distances**: without calibration, metres are estimated from the median player height on screen (≈ 1.8 m), so thresholds survive zoom. For a fixed camera, pass a homography (`GroundMapper.from_points(image_pts, pitch_pts_m)`) for real pitch coordinates.
+- **Ball**: the most plausible detection near the last position; short gaps (≤ 1 s) are bridged; physically impossible jumps are rejected.
+
+```bash
+pip install -e '.[football]'
+videoanalyser-football match.mp4 --weights yolo11m.pt \
+    --out-video annotated.mp4 --out-vtt events.vtt --out-json events.json
+# live / stream: drop stale frames to stay current
+videoanalyser-football rtsp://camera/stream --realtime --out-vtt events.vtt
+```
+
+`events.vtt` is a standard WebVTT caption file: a web app can show the labels on top of an HTML5 or embedded player, synced to playback time, without re-encoding video.
+
+### Limits to know about
+
+- **Ball detection** is the weak link with COCO weights (`sports ball` is small and blurry in broadcast footage). Football-specific weights with player / goalkeeper / referee / ball classes are much better; class names are mapped automatically.
+- **Moving broadcast camera**: positions are in the camera frame, so pans add apparent speed. Thresholds are conservative; camera-motion compensation (optical flow on the pitch) is the next improvement.
+- **Latency**: a pass is known only when the receiver controls the ball, so show the video ~1-2 s behind live.
+- **Speed**: `yolo11n` on CPU ran ~6 FPS at 1280 px in testing; use a GPU for 10+ FPS in real time.
+- **Footage rights**: downloading YouTube videos is against YouTube's terms and match broadcasts are copyrighted. Use your own or licensed clips.
