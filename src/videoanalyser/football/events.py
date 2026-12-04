@@ -136,6 +136,10 @@ class PossessionDetector:
         self.events += out
         return out
 
+    @property
+    def holder_id(self) -> int | None:
+        return self.holder.player.track_id if self.holder else None
+
     # -- helpers ---------------------------------------------------------------
 
     def _nearest(self, players: list[PlayerPos], ball: tuple[float, float]) -> PlayerPos | None:

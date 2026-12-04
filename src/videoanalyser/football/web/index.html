@@ -22,6 +22,8 @@
   #hint { position:absolute; color:var(--muted); text-align:center; padding:24px; max-width:520px; }
   #banner { position:absolute; top:16px; left:50%; transform:translateX(-50%); padding:8px 18px; border-radius:8px;
             font-size:20px; font-weight:700; background:rgba(0,0,0,.75); display:none; white-space:nowrap; }
+  #buffering { position:absolute; bottom:16px; left:50%; transform:translateX(-50%); padding:6px 14px; border-radius:6px;
+               background:rgba(0,0,0,.7); color:var(--muted); display:none; }
   aside { background:var(--panel); border-radius:8px; padding:12px; overflow:auto; display:flex; flex-direction:column; gap:12px; }
   .stats { display:grid; grid-template-columns:1fr 1fr; gap:6px 10px; font-variant-numeric:tabular-nums; }
   .stats span { color:var(--muted); }
@@ -44,6 +46,7 @@
   <label>FPS <input id="fps" type="number" min="1" max="30" value="10"></label>
   <label>Width <input id="width" type="number" min="320" max="1920" step="16" value="1280"></label>
   <label>JPEG <input id="quality" type="number" min="0.3" max="0.95" step="0.05" value="0.85"></label>
+  <label title="Show the video this many seconds late, with labels in sync. 0 = live, labels may lag.">Delay s <input id="delay" type="number" min="0" max="30" step="1" value="6"></label>
   <span id="status">Not sharing</span>
 </header>
 <main>
@@ -53,13 +56,14 @@
       Frames are sent to the local analyser; boxes and pass / dribble / interception labels appear here.
       Nothing is recorded.</div>
     <div id="banner"></div>
+    <div id="buffering"></div>
   </div>
   <aside>
     <div class="stats">
       <span>Sent</span><b id="sSent">0</b>
       <span>Processed</span><b id="sProc">0</b>
       <span>Dropped (server)</span><b id="sDrop">0</b>
-      <span>Latency</span><b id="sLat">–</b>
+      <span>Analysis lag</span><b id="sLat">–</b>
       <span>Analysis FPS</span><b id="sFps">–</b>
       <span>Teams</span><b id="sTeams">learning…</b>
       <span>Ball found</span><b id="sBall">–</b>
@@ -77,19 +81,22 @@ const grab = document.createElement("canvas"), gctx = grab.getContext("2d");
 const video = document.createElement("video");
 video.muted = true; video.playsInline = true;
 
-const MAX_IN_FLIGHT = 2;          // client-side cap; the server also drops stale frames
 const LABEL_MS = 2500;
 const COLORS = { pass: "#4cc38a", dribble: "#f0b429", interception: "#ef5b5b" };
 
-let stream = null, ws = null, timer = null, t0 = 0, inFlight = 0, sent = 0;
-let last = null, banner = null, procTimes = [], ballHits = [];
+// Settings are read when sharing starts.
+let S = { fps: 10, width: 1280, quality: 0.85, delay: 6 };
+let stream = null, ws = null, timer = null, t0 = 0, inFlight = 0, sent = 0, tick = 0;
+let maxInFlight = 2;
+let last = null, banner = null, procTimes = [], ballHits = [], errorCount = 0;
+// Delayed view: captured frames (t, blob) and analysis results by frame time.
+let frames = [], results = [], pendingEvents = [], shownFrame = null, shownBitmap = null, decoding = false;
 
 function setStatus(s, isError = false) {
   $("status").textContent = s;
   $("status").classList.toggle("error", isError);
 }
 
-let errorCount = 0;
 function showError(r) {
   errorCount++;
   $("error").style.display = "block";
@@ -97,7 +104,11 @@ function showError(r) {
   setStatus(r.fatal ? "Analyser error, see panel" : "Frames are failing, see panel", true);
 }
 
+const nowS = () => (performance.now() - t0) / 1000;
+
 async function start() {
+  S = { fps: Math.max(1, +$("fps").value), width: +$("width").value, quality: +$("quality").value,
+        delay: Math.max(0, +$("delay").value) };
   try {
     stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: false });
   } catch (e) { setStatus("Sharing cancelled"); return; }
@@ -106,19 +117,24 @@ async function start() {
   stream.getVideoTracks()[0].addEventListener("ended", stop);
   $("hint").style.display = "none";
   $("toggle").textContent = "Stop"; $("toggle").classList.add("stop");
+  frames = []; results = []; pendingEvents = []; shownFrame = null; last = null; banner = null;
+  // With a delay the server may build a backlog up to (most of) the delay.
+  maxInFlight = S.delay > 0 ? Math.max(2, Math.round(S.delay * S.fps * 0.8)) : 2;
   connect();
   requestAnimationFrame(render);
 }
 
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws = new WebSocket(`${proto}://${location.host}/ws?delay=${S.delay}&fps=${S.fps}`);
   ws.binaryType = "arraybuffer";
   ws.onopen = () => {
     errorCount = 0; $("error").style.display = "none";
     setStatus("Connected · loading model…");
-    t0 = performance.now(); inFlight = 0;
-    timer = setInterval(sendFrame, 1000 / Math.max(1, +$("fps").value));
+    t0 = performance.now(); inFlight = 0; tick = 0;
+    // In delayed mode capture at 2x the analysis rate for smoother playback; every 2nd frame is analysed.
+    const captureFps = S.delay > 0 ? S.fps * 2 : S.fps;
+    timer = setInterval(capture, 1000 / captureFps);
   };
   ws.onmessage = (m) => onResult(JSON.parse(m.data));
   ws.onclose = () => { if (stream && !$("status").classList.contains("error")) setStatus("Disconnected from analyser"); clearInterval(timer); };
@@ -130,45 +146,56 @@ function stop() {
   if (ws) { ws.close(); ws = null; }
   if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
   $("toggle").textContent = "Share a tab"; $("toggle").classList.remove("stop");
+  $("buffering").style.display = "none";
   setStatus("Not sharing");
 }
 
-function sendFrame() {
+function capture() {
   if (!ws || ws.readyState !== WebSocket.OPEN || !video.videoWidth) return;
-  if (inFlight >= MAX_IN_FLIGHT) return;          // skip instead of queueing: stay live
-  const w = Math.min(+$("width").value, video.videoWidth);
+  const analyse = S.delay > 0 ? (tick++ % 2 === 0) : true;
+  if (S.delay === 0 && inFlight >= maxInFlight) return;      // live: skip instead of queueing
+  const w = Math.min(S.width, video.videoWidth);
   const h = Math.round(video.videoHeight * w / video.videoWidth);
   grab.width = w; grab.height = h;
   gctx.drawImage(video, 0, 0, w, h);
-  const t = (performance.now() - t0) / 1000;
-  inFlight++;
+  const t = nowS();
+  const send = analyse && inFlight < maxInFlight;
+  if (send) inFlight++;
   grab.toBlob(async (blob) => {
-    if (!blob || !ws || ws.readyState !== WebSocket.OPEN) { inFlight--; return; }
+    if (!blob) { if (send) inFlight--; return; }
+    if (S.delay > 0) frames.push({ t, blob });
+    if (!send) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) { inFlight--; return; }
     const head = new ArrayBuffer(8);
     new DataView(head).setFloat64(0, t, true);
     ws.send(await new Blob([head, blob]).arrayBuffer());
     $("sSent").textContent = ++sent;
-  }, "image/jpeg", +$("quality").value);
+  }, "image/jpeg", S.quality);
 }
 
 function onResult(r) {
   if (r.type === "error") { showError(r); inFlight = Math.max(0, inFlight - 1); return; }
   inFlight = Math.max(0, inFlight - 1);
-  // The server keeps only the newest frame, so frames it dropped never get a reply.
-  // Reset the counter when replies show we are ahead of the server.
-  if (r.dropped > (last ? last.dropped : 0)) inFlight = 0;
+  // Frames the server dropped never get a reply; resync when drops increase.
+  if (last && r.dropped > last.dropped) inFlight = Math.max(0, inFlight - (r.dropped - last.dropped));
   last = r;
   const now = performance.now();
   procTimes.push(now); procTimes = procTimes.filter((x) => now - x < 2000);
-  if (!errorCount) setStatus("Live");
+  if (!errorCount) setStatus(S.delay > 0 ? `Delayed view · ${S.delay}s behind` : "Live");
+  const lag = nowS() - r.t;
   $("sProc").textContent = r.processed;
   $("sDrop").textContent = r.dropped;
-  $("sLat").textContent = `${Math.round((now - t0) - r.t * 1000)} ms`;
+  $("sLat").textContent = `${lag.toFixed(1)} s` + (S.delay > 0 && lag > S.delay ? " ⚠ slower than the delay" : "");
   $("sFps").textContent = (procTimes.length / 2).toFixed(1);
   $("sTeams").textContent = r.teams_ready ? "ready" : "learning… (needs players in view)";
   ballHits.push(r.ball_seen ? 1 : 0); if (ballHits.length > 50) ballHits.shift();
   $("sBall").textContent = `${Math.round(100 * ballHits.reduce((a, b) => a + b, 0) / ballHits.length)}% of frames`;
-  for (const e of r.events) addEvent(e);
+  if (S.delay > 0) {
+    results.push(r);
+    pendingEvents.push(...r.events);  // shown when the delayed video reaches them
+  } else {
+    for (const e of r.events) addEvent(e);
+  }
 }
 
 function addEvent(e) {
@@ -183,11 +210,7 @@ function addEvent(e) {
 
 function render() {
   if (!stream) return;
-  if (video.videoWidth) {
-    if (view.width !== video.videoWidth) { view.width = video.videoWidth; view.height = video.videoHeight; }
-    ctx.drawImage(video, 0, 0);
-    if (last) drawResult(last);
-  }
+  if (S.delay > 0) renderDelayed(); else renderLive();
   const b = $("banner");
   if (banner && performance.now() < banner.until) {
     b.style.display = "block"; b.textContent = banner.e.text; b.style.color = COLORS[banner.e.kind] || "#fff";
@@ -195,8 +218,42 @@ function render() {
   requestAnimationFrame(render);
 }
 
-function drawResult(r) {
-  const s = view.width / r.w;          // results are in sent-frame pixels
+function renderLive() {
+  if (!video.videoWidth) return;
+  if (view.width !== video.videoWidth) { view.width = video.videoWidth; view.height = video.videoHeight; }
+  ctx.drawImage(video, 0, 0);
+  if (last) drawResult(last, view.width / last.w);
+}
+
+function renderDelayed() {
+  const target = nowS() - S.delay;
+  const buf = $("buffering");
+  if (target < 0) {
+    buf.style.display = "block";
+    buf.textContent = `Buffering… video starts in ${Math.ceil(-target)} s`;
+  } else { buf.style.display = "none"; }
+  // Newest captured frame at or before the target time.
+  let i = -1;
+  for (let k = 0; k < frames.length && frames[k].t <= target; k++) i = k;
+  if (i >= 0 && frames[i] !== shownFrame && !decoding) {
+    const f = frames[i];
+    decoding = true;
+    createImageBitmap(f.blob).then((bmp) => {
+      if (shownBitmap) shownBitmap.close();
+      shownBitmap = bmp; shownFrame = f; decoding = false;
+    }, () => { decoding = false; });
+  }
+  if (i > 0) frames.splice(0, i - 1);           // keep memory bounded
+  while (results.length > 1 && results[1].t <= target) results.shift();
+  while (pendingEvents.length && pendingEvents[0].t <= target) addEvent(pendingEvents.shift());
+  if (!shownBitmap) return;
+  if (view.width !== shownBitmap.width) { view.width = shownBitmap.width; view.height = shownBitmap.height; }
+  ctx.drawImage(shownBitmap, 0, 0);
+  const r = results.length && results[0].t <= target ? results[0] : null;
+  if (r && target - r.t < 0.5) drawResult(r, view.width / r.w);  // no stale boxes if analysis fell behind
+}
+
+function drawResult(r, s) {
   ctx.lineWidth = Math.max(2, 2 * s);
   ctx.font = `${Math.round(12 * s)}px system-ui`;
   for (const p of r.players) {

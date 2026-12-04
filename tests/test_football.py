@@ -32,7 +32,7 @@ async def test_synthetic_match_detects_dribble_pass_interception(tmp_path):
         (EventKind.INTERCEPTION, 2, 5),
     ]
     dribble, pas, inter = report.events
-    assert 2.0 <= dribble.t <= 4.0 and dribble.distance_m >= 3.0
+    assert 2.0 <= dribble.t <= 3.0 and dribble.distance_m >= 0.8  # quick rules: called within ~0.5 s
     assert 4.5 <= pas.t <= 5.0 and pas.peak_speed_mps > 8 and 7 <= pas.distance_m <= 9
     assert pas.from_team == pas.to_team and inter.from_team != inter.to_team
     assert report.frames_dropped == 0
@@ -197,3 +197,57 @@ def test_analyzer_ignores_implausible_balls():
     ImageDraw.Draw(img).rectangle((560, 0, 650, 40), fill=(230, 230, 230))
     r = analyzer.process(Frame(0, 0.0, img), dets + [fake])
     assert r.ball is not None and r.ball.pixel != fake.center
+
+
+async def test_camera_following_the_ball_still_detects_events():
+    """Broadcast cameras keep the ball near the centre; on screen the dribbler barely moves."""
+    from football_sim import PanningDetector, PanningSource
+
+    report = await run_football(PanningSource(), PanningDetector(), cfg())
+    assert [(e.kind, e.from_id, e.to_id) for e in report.events] == [
+        (EventKind.DRIBBLE, 1, 1),
+        (EventKind.PASS, 1, 2),
+        (EventKind.INTERCEPTION, 2, 5),
+    ]
+
+    # Without camera compensation the dribble is invisible.
+    report = await run_football(PanningSource(), PanningDetector(), cfg(compensate_camera=False))
+    assert EventKind.DRIBBLE not in [e.kind for e in report.events]
+
+
+def test_camera_motion_measures_pan():
+    from football_sim import frame_at_panning, pan_at
+
+    from videoanalyser.football.camera import CameraMotion
+
+    cam = CameraMotion()
+    t0, t1 = 2.0, 3.0
+    cam.update(Image.fromarray(frame_at_panning(t0)[0]))
+    for i in range(1, 11):
+        off = cam.update(Image.fromarray(frame_at_panning(t0 + i * 0.1)[0]))
+    true_shift = -(pan_at(t1) - pan_at(t0))  # content moves left when the camera pans right
+    assert abs(off[0] - true_shift) < 0.15 * abs(true_shift) + 4
+
+
+def test_quick_rules_same_player_renumbered_is_not_a_pass():
+    from videoanalyser.football.quick import QuickEventDetector
+
+    d = QuickEventDetector()
+    out = []
+    for i in range(10):
+        t = i * 0.1
+        pid = 1 if i < 5 else 7  # tracker re-numbers the same player mid-way
+        out += d.update(t, [PlayerPos(pid, "A", (0.0, 0.0))], ball(t, 0.3))
+    assert out == [] and d.holder_id == 7
+
+
+def test_quick_rules_single_frame_flicker_is_ignored():
+    from videoanalyser.football.quick import QuickEventDetector
+
+    d = QuickEventDetector()
+    out = []
+    for i in range(12):
+        t = i * 0.1
+        p = PlayerPos(5, "B", (0.0, 0.0)) if i == 6 else PlayerPos(1, "A", (0.0, 0.0))
+        out += d.update(t, [p], ball(t, 0.3))
+    assert out == []  # opponent "owned" the ball for one frame only

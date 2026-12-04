@@ -77,6 +77,20 @@ video ─► FrameSampler (10 FPS, 1280 px) ─► DropOldestQueue ─► YOLO +
                                                                                    └ PossessionDetector
 ```
 
+Two rule sets are available (`--rules`):
+
+**`quick` (default)**: decides from a few frames, like a viewer would. The *owner* is the nearest team-assigned player to the ball (within 2 m). A new owner must be seen in 2 consecutive analysed frames (~0.2 s).
+
+| Event | Quick rule |
+|---|---|
+| **Dribble** | Same owner, and over the last ~0.5 s the ball and the owner both moved (≥ 0.8 m / 0.5 m) in the same direction. |
+| **Pass** | Ownership moves to a teammate at least 3 m away. (A new tracker ID right where the old owner was is treated as the same player.) |
+| **Interception** | Ownership moves to a player of the other team. |
+
+Positions are **camera-compensated**: broadcast cameras follow the ball, so on screen a dribbler and the ball barely move. The pan between frames is measured with phase correlation (`camera.py`) and subtracted.
+
+**`possession`**: the original, stricter state machine:
+
 | Event | Rule (defaults, all configurable) |
 |---|---|
 | **Dribble** | A player holds the ball (within 1.5 m of their feet) and carries it at least 3 m. |
@@ -116,6 +130,8 @@ pip install -e '.[live]'
 videoanalyser-live                       # picks CUDA, then Apple mps, then CPU; bigger model: --weights yolo11m.pt
 # open http://localhost:8000 in Chrome or Edge -> "Share a tab" -> pick the match tab
 ```
+
+**Delayed view (default 6 s, "Delay s" field).** The page shows the shared video a few seconds late and draws each frame's boxes and each event exactly when the delayed video reaches it, so labels are in sync even when the analysis is slower than real time. The server gets that many seconds of backlog to work through instead of dropping frames, and the quick rules see every analysed frame. Set the delay to 0 for the old live mode (current video, labels slightly behind).
 
 How it works: the page captures the shared tab with `getDisplayMedia`, downsizes each frame (default 960 px, 10 FPS, JPEG 0.7) and sends it over a WebSocket to the local server, which runs the detector, team classifier and possession rules and sends back boxes, ball, holder and new events. The page draws them over the shared video and lists events on the side. Nothing is recorded or stored.
 

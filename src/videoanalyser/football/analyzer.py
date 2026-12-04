@@ -16,6 +16,8 @@ from ..frames import Frame
 from ..sampler import FrameSampler
 import statistics
 
+from .camera import CameraMotion
+from .quick import QuickEventDetector
 from .ball import BallState, BallTracker, plausible_ball
 from .commentary import Commentator
 from .config import FootballConfig
@@ -47,9 +49,17 @@ class FootballAnalyzer:
         self.mapper = mapper or GroundMapper(player_height_m=self.cfg.player_height_m)
         self.teams = teams or TeamClassifier(warmup=self.cfg.team_warmup_samples)
         self.ball = BallTracker(max_gap_s=self.cfg.ball_max_gap_s)
-        self.possession = PossessionDetector(self.cfg.thresholds)
+        if self.cfg.rules == "quick":
+            self.possession = QuickEventDetector(self.cfg.quick)
+        elif self.cfg.rules == "possession":
+            self.possession = PossessionDetector(self.cfg.thresholds)
+        else:
+            raise ValueError(f"unknown rules {self.cfg.rules!r}")
+        self.camera = CameraMotion() if self.cfg.compensate_camera else None
 
     def process(self, frame: Frame, detections: list[Detection]) -> FrameResult:
+        if self.camera is not None:
+            self.mapper.offset = self.camera.update(frame.image)
         self.mapper.update_scale(detections)
         players = [d for d in detections if d.is_player]
         team_by_idx = self.teams.assign(frame.image, players)
@@ -64,7 +74,7 @@ class FootballAnalyzer:
             if team is not None and d.track_id is not None
         ]
         events = self.possession.update(frame.timestamp, positions, ball) if self.mapper.ready else []
-        holder = self.possession.holder.player.track_id if self.possession.holder else None
+        holder = self.possession.holder_id
         return FrameResult(frame, labelled, ball, events, holder)
 
 

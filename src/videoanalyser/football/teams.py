@@ -118,8 +118,11 @@ class TeamClassifier:
             c = colors[i]
             team = self.predict_color(c) if c is not None else None
             if d.track_id is not None:
-                self._votes[d.track_id][team] += 1
-                team = self._votes[d.track_id].most_common(1)[0][0]
+                votes = self._votes[d.track_id]
+                votes[team] += 1
+                # A known team beats "no team" votes from occluded or cut-off crops.
+                known = [(n, k) for k, n in votes.items() if k is not None]
+                team = max(known)[1] if known and max(known)[0] >= votes[None] * 0.25 else None
             out[i] = team
         return out
 

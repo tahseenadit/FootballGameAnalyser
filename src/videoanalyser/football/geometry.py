@@ -26,6 +26,7 @@ class GroundMapper:
         self.player_height_m = player_height_m
         self.smoothing = smoothing
         self.px_per_m: float | None = None
+        self.offset = (0.0, 0.0)  # accumulated camera pan (content shift, px); see camera.py
 
     @classmethod
     def from_points(cls, image_pts, pitch_pts_m, **kw) -> "GroundMapper":
@@ -51,7 +52,7 @@ class GroundMapper:
             v = self.H @ np.array([xy[0], xy[1], 1.0])
             return float(v[0] / v[2]), float(v[1] / v[2])
         s = self.px_per_m or 1.0
-        return xy[0] / s, xy[1] / s
+        return (xy[0] - self.offset[0]) / s, (xy[1] - self.offset[1]) / s
 
     @property
     def ready(self) -> bool:
