@@ -106,3 +106,19 @@ videoanalyser-football rtsp://camera/stream --realtime --out-vtt events.vtt
 - **Latency**: a pass is known only when the receiver controls the ball, so show the video ~1-2 s behind live.
 - **Speed**: `yolo11n` on CPU ran ~6 FPS at 1280 px in testing; use a GPU for 10+ FPS in real time.
 - **Footage rights**: downloading YouTube videos is against YouTube's terms and match broadcasts are copyrighted. Use your own or licensed clips.
+
+## Live test in the browser
+
+Play a match in any tab (or a window/app), share it with the analyser page, and watch boxes and pass / dribble / interception labels appear on it live.
+
+```bash
+pip install -e '.[live]'
+videoanalyser-live                       # yolo11n on CPU; add --weights yolo11m.pt --device 0 on a GPU
+# open http://localhost:8000 in Chrome or Edge -> "Share a tab" -> pick the match tab
+```
+
+How it works: the page captures the shared tab with `getDisplayMedia`, downsizes each frame (default 960 px, 10 FPS, JPEG 0.7) and sends it over a WebSocket to the local server, which runs the detector, team classifier and possession rules and sends back boxes, ball, holder and new events. The page draws them over the shared video and lists events on the side. Nothing is recorded or stored.
+
+To stay live, the page keeps at most 2 frames in flight and the server keeps only the newest frame (drop-oldest queue of size 1); the side panel shows sent / processed / dropped frames, end-to-end latency and analysis FPS. Measured in a headless Chrome on CPU with `yolo11n` at 640 px: ~9 analysed frames/s, ~120 ms latency.
+
+Tips: share the *tab* (not the whole screen) so the capture is just the video; make the match video fill the tab; keep the analyser page visible in a second window. Team colours are learned over the first seconds ("Teams: learning…"). Screen capture needs `localhost` or HTTPS.

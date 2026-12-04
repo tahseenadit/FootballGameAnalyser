@@ -1,0 +1,54 @@
+import io
+import struct
+
+import pytest
+from PIL import Image
+
+fastapi = pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient  # noqa: E402
+
+from football_sim import FPS, SimDetector, frame_at  # noqa: E402
+from videoanalyser.football.config import FootballConfig  # noqa: E402
+from videoanalyser.football.live import create_app, decode_message  # noqa: E402
+
+
+def message(t: float) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(frame_at(t)[0]).save(buf, "JPEG", quality=90)
+    return struct.pack("<d", t) + buf.getvalue()
+
+
+def test_page_is_served():
+    client = TestClient(create_app(SimDetector))
+    r = client.get("/")
+    assert r.status_code == 200 and "getDisplayMedia" in r.text and "/ws" in r.text
+
+
+def test_decode_message():
+    f = decode_message(message(1.5), 7)
+    assert f.timestamp == 1.5 and f.index == 7 and f.image.size == (1280, 720)
+
+
+def test_websocket_streams_boxes_and_events():
+    app = create_app(SimDetector, FootballConfig(team_warmup_samples=40))
+    events, results = [], []
+    with TestClient(app).websocket_connect("/ws") as ws:
+        for i in range(8 * FPS):
+            ws.send_bytes(message(i / FPS))
+            r = ws.receive_json()  # lock-step: no frame is dropped
+            results.append(r)
+            events += r["events"]
+    assert [(e["kind"], e["from_id"], e["to_id"]) for e in events] == [
+        ("dribble", 1, 1), ("pass", 1, 2), ("interception", 2, 5)]
+    last = results[-1]
+    assert last["teams_ready"] and last["holder"] == 5 and last["dropped"] == 0
+    assert len(last["players"]) == 9 and last["ball"] is not None and (last["w"], last["h"]) == (1280, 720)
+    assert {p["team"] for p in last["players"]} == {"A", "B", None}
+
+
+def test_bad_frame_reports_error_and_session_continues():
+    with TestClient(create_app(SimDetector)).websocket_connect("/ws") as ws:
+        ws.send_bytes(struct.pack("<d", 0.0) + b"not a jpeg")
+        assert ws.receive_json()["type"] == "error"
+        ws.send_bytes(message(0.1))
+        assert ws.receive_json()["type"] == "result"
