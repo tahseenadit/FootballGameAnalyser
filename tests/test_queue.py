@@ -41,3 +41,15 @@ async def test_get_many_waits_for_n_unless_closed():
     await q.put(4)
     await q.close()
     assert await q.get_many(3) == [4]
+
+
+async def test_blocking_put_applies_backpressure():
+    q = DropOldestQueue(2)
+    await q.put(1, block=True)
+    await q.put(2, block=True)
+    t = asyncio.create_task(q.put(3, block=True))
+    await asyncio.sleep(0.01)
+    assert not t.done() and q.dropped == 0
+    assert await q.get() == 1
+    await t
+    assert [await q.get(), await q.get()] == [2, 3] and q.dropped == 0

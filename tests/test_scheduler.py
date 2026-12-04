@@ -101,3 +101,13 @@ async def test_realtime_overload_drops_oldest(make_frame):
     assert q.dropped > 20
     idx = [d.index for d in out]
     assert idx == sorted(idx) and idx[-1] >= 37  # stays near the live edge
+
+
+async def test_offline_run_with_slow_model_drops_nothing():
+    from videoanalyser.config import PipelineConfig, SamplerConfig
+    from videoanalyser.pipeline import run_pipeline
+    from videoanalyser.sampler import SyntheticSource
+
+    cfg = PipelineConfig(sampler=SamplerConfig(fps=10), queue_size=2)
+    report = await run_pipeline(SyntheticSource(seconds=2), MockBackend(latency_s=0.01), cfg)
+    assert report.frames_dropped == 0 and report.stats.frames_described == 20

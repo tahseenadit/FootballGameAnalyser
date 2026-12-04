@@ -28,3 +28,9 @@ async def test_produce_closes_queue():
     q = DropOldestQueue(100)
     await FrameSampler(SyntheticSource(seconds=1), SamplerConfig(fps=4)).produce(q)
     assert q.closed and len(q) == 4
+
+
+def test_float_rounding_does_not_add_frames():
+    for fps in (3, 6, 10, 15):
+        frames = list(FrameSampler(SyntheticSource(seconds=2, fps=30), SamplerConfig(fps=fps)))
+        assert len(frames) == 2 * fps, fps

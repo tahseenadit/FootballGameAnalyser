@@ -94,7 +94,7 @@ class FrameSampler:
             if ts + 1e-9 < next_ts:
                 continue
             # Skip ahead if the source jumped (avoid bursts after gaps).
-            while next_ts <= ts:
+            while next_ts <= ts + 1e-9:
                 next_ts += interval
             img = Image.fromarray(rgb)
             img = img.resize(target_size(img.width, img.height, self.cfg), Image.BILINEAR)
@@ -107,8 +107,9 @@ class FrameSampler:
         """Push sampled frames into ``queue`` (a DropOldestQueue), then close it.
 
         Decoding runs in a worker thread so it never blocks the event loop. With
-        ``realtime=True`` frames are released on the source clock, which is what
-        makes the drop-oldest policy matter.
+        ``realtime=True`` frames are released on the source clock and the queue
+        drops the oldest frame when inference falls behind. Without it (offline
+        file processing) the sampler waits for queue space so every frame is used.
         """
         it = iter(self)
         start = time.monotonic()
@@ -122,6 +123,7 @@ class FrameSampler:
                     delay = frame.timestamp - (time.monotonic() - start)
                     if delay > 0:
                         await asyncio.sleep(delay)
-                await queue.put(frame)
+                # Live: drop stale frames. Offline file: apply backpressure instead.
+                await queue.put(frame, block=not self.cfg.realtime)
         finally:
             await queue.close()

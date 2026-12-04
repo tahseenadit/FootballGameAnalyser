@@ -37,9 +37,16 @@ class DropOldestQueue(Generic[T]):
     def closed(self) -> bool:
         return self._closed
 
-    async def put(self, item: T) -> T | None:
-        """Enqueue ``item``. Never blocks. Returns the dropped item, if any."""
+    async def put(self, item: T, block: bool = False) -> T | None:
+        """Enqueue ``item`` and return the dropped item, if any.
+
+        ``block=False`` (live sources): never waits; drops the oldest item when full.
+        ``block=True`` (files processed offline): waits for space instead, so no
+        frame is lost just because decoding is faster than inference.
+        """
         async with self._cond:
+            if block:
+                await self._cond.wait_for(lambda: self._closed or len(self._items) < self.maxsize)
             if self._closed:
                 raise QueueClosed("put on closed queue")
             dropped = None
@@ -50,7 +57,7 @@ class DropOldestQueue(Generic[T]):
                     self._on_drop(dropped)
             self._items.append(item)
             self.put_count += 1
-            self._cond.notify()
+            self._cond.notify_all()
             return dropped
 
     async def get(self) -> T:
@@ -60,7 +67,9 @@ class DropOldestQueue(Generic[T]):
                 if self._closed:
                     raise QueueClosed
                 await self._cond.wait()
-            return self._items.popleft()
+            item = self._items.popleft()
+            self._cond.notify_all()
+            return item
 
     async def get_many(self, n: int) -> list[T]:
         """Wait for at least one item, then take up to ``n`` immediately available.
@@ -73,7 +82,9 @@ class DropOldestQueue(Generic[T]):
                 await self._cond.wait()
             if not self._items:
                 raise QueueClosed
-            return [self._items.popleft() for _ in range(min(n, len(self._items)))]
+            items = [self._items.popleft() for _ in range(min(n, len(self._items)))]
+            self._cond.notify_all()
+            return items
 
     async def close(self) -> None:
         async with self._cond:
