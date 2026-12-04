@@ -5,8 +5,49 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+import numpy as np
+from PIL import Image
+
 from .geometry import GroundMapper
 from .types import Detection
+
+
+def grass_ratio(image: Image.Image, det: Detection, pad: float = 1.5) -> float:
+    """Share of grass-green pixels in a window around ``det`` (the ball itself is tiny)."""
+    x1, y1, x2, y2 = det.bbox
+    w, h = max(x2 - x1, 1.0), max(y2 - y1, 1.0)
+    box = (
+        max(int(x1 - pad * w), 0),
+        max(int(y1 - pad * h), 0),
+        min(int(x2 + pad * w), image.width),
+        min(int(y2 + pad * h), image.height),
+    )
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return 0.0
+    hsv = np.asarray(image.crop(box).convert("HSV"), dtype=np.float32).reshape(-1, 3)
+    hue = hsv[:, 0] * 360 / 255
+    return float(((hue > 60) & (hue < 170) & (hsv[:, 1] > 50) & (hsv[:, 2] > 40)).mean())
+
+
+def plausible_ball(
+    image: Image.Image,
+    det: Detection,
+    player_height_px: float | None,
+    min_grass: float = 0.5,
+    size_range: tuple[float, float] = (0.03, 0.3),
+) -> bool:
+    """Reject ball-like false positives: things off the pitch (ad boards, crowd)
+    and blobs too big or too small for a ball next to the players (shoes, heads).
+
+    A ball is ~0.22 m, i.e. ~0.12 of a player's height; motion blur makes it
+    look bigger, hence the generous range.
+    """
+    if player_height_px:
+        size = max(det.bbox[2] - det.bbox[0], det.bbox[3] - det.bbox[1])
+        lo, hi = size_range
+        if not lo * player_height_px <= size <= hi * player_height_px:
+            return False
+    return grass_ratio(image, det) >= min_grass
 
 
 @dataclass
