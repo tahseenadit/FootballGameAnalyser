@@ -32,6 +32,9 @@
   .pass { border-color:var(--pass) !important; } .dribble { border-color:var(--dribble) !important; }
   .interception { border-color:var(--interception) !important; }
   #status { color:var(--muted); }
+  #status.error { color:var(--interception); font-weight:600; }
+  #error { display:none; background:#3a1d1d; border:1px solid var(--interception); color:#ffd7d7; border-radius:6px;
+           padding:8px 10px; white-space:pre-wrap; font-size:12px; max-height:160px; overflow:auto; }
 </style>
 </head>
 <body>
@@ -60,6 +63,7 @@
       <span>Analysis FPS</span><b id="sFps">–</b>
       <span>Teams</span><b id="sTeams">learning…</b>
     </div>
+    <div id="error"></div>
     <h2>Events</h2>
     <ul id="feed"></ul>
   </aside>
@@ -79,7 +83,18 @@ const COLORS = { pass: "#4cc38a", dribble: "#f0b429", interception: "#ef5b5b" };
 let stream = null, ws = null, timer = null, t0 = 0, inFlight = 0, sent = 0;
 let last = null, banner = null, procTimes = [];
 
-function setStatus(s) { $("status").textContent = s; }
+function setStatus(s, isError = false) {
+  $("status").textContent = s;
+  $("status").classList.toggle("error", isError);
+}
+
+let errorCount = 0;
+function showError(r) {
+  errorCount++;
+  $("error").style.display = "block";
+  $("error").textContent = (r.fatal ? "Analyser could not start:\n" : `Analysis failed on ${errorCount} frame(s). Last error:\n`) + r.message;
+  setStatus(r.fatal ? "Analyser error, see panel" : "Frames are failing, see panel", true);
+}
 
 async function start() {
   try {
@@ -99,12 +114,13 @@ function connect() {
   ws = new WebSocket(`${proto}://${location.host}/ws`);
   ws.binaryType = "arraybuffer";
   ws.onopen = () => {
+    errorCount = 0; $("error").style.display = "none";
     setStatus("Connected · loading model…");
     t0 = performance.now(); inFlight = 0;
     timer = setInterval(sendFrame, 1000 / Math.max(1, +$("fps").value));
   };
   ws.onmessage = (m) => onResult(JSON.parse(m.data));
-  ws.onclose = () => { if (stream) setStatus("Disconnected from analyser"); clearInterval(timer); };
+  ws.onclose = () => { if (stream && !$("status").classList.contains("error")) setStatus("Disconnected from analyser"); clearInterval(timer); };
   ws.onerror = () => setStatus("Cannot reach the analyser server");
 }
 
@@ -135,7 +151,7 @@ function sendFrame() {
 }
 
 function onResult(r) {
-  if (r.type === "error") { console.warn(r.message); inFlight = Math.max(0, inFlight - 1); return; }
+  if (r.type === "error") { showError(r); inFlight = Math.max(0, inFlight - 1); return; }
   inFlight = Math.max(0, inFlight - 1);
   // The server keeps only the newest frame, so frames it dropped never get a reply.
   // Reset the counter when replies show we are ahead of the server.
@@ -143,12 +159,12 @@ function onResult(r) {
   last = r;
   const now = performance.now();
   procTimes.push(now); procTimes = procTimes.filter((x) => now - x < 2000);
-  setStatus("Live");
+  if (!errorCount) setStatus("Live");
   $("sProc").textContent = r.processed;
   $("sDrop").textContent = r.dropped;
   $("sLat").textContent = `${Math.round((now - t0) - r.t * 1000)} ms`;
   $("sFps").textContent = (procTimes.length / 2).toFixed(1);
-  $("sTeams").textContent = r.teams_ready ? "ready" : "learning…";
+  $("sTeams").textContent = r.teams_ready ? "ready" : "learning… (needs players in view)";
   for (const e of r.events) addEvent(e);
 }
 
