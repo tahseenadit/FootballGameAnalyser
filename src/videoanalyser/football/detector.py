@@ -140,10 +140,11 @@ class UltralyticsDetector:
             x1, y1, x2, y2, tid, score, cls = row[:7]
             if score < self.player_conf * 0.5:
                 continue
-            out.append(Detection(self.class_map[int(cls)], (x1, y1, x2, y2), float(score), int(tid)))
+            box = (float(x1), float(y1), float(x2), float(y2))  # plain floats: numpy types break JSON
+            out.append(Detection(self.class_map[int(cls)], box, float(score), int(tid)))
         xyxy = boxes.xyxy.tolist()
         for i in ball_idx:
-            out.append(Detection("ball", tuple(xyxy[i]), float(confs[i]), None))
+            out.append(Detection("ball", tuple(float(v) for v in xyxy[i]), float(confs[i]), None))
         return out
 
 

@@ -61,3 +61,23 @@ def test_detector_start_failure_is_reported_to_the_page():
     with TestClient(create_app(broken)).websocket_connect("/ws") as ws:
         r = ws.receive_json()
     assert r["type"] == "error" and r["fatal"] and "CUDA" in r["message"]
+
+
+def test_numpy_typed_detections_are_sent():
+    """Real trackers return numpy float32 boxes; they must still reach the page (regression)."""
+    import numpy as np
+
+    from videoanalyser.football.types import Detection
+
+    class NumpyDetector(SimDetector):
+        def detect(self, frame):
+            return [Detection(d.cls, tuple(np.float32(v) for v in d.bbox), np.float32(d.conf),
+                              None if d.track_id is None else np.int64(d.track_id))
+                    for d in super().detect(frame)]
+
+    with TestClient(create_app(NumpyDetector, FootballConfig(team_warmup_samples=40))).websocket_connect("/ws") as ws:
+        for i in range(10):
+            ws.send_bytes(message(i / FPS))
+            r = ws.receive_json()
+            assert r["type"] == "result", r
+    assert len(r["players"]) == 9 and r["ball"] is not None
