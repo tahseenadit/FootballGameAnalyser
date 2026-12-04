@@ -18,6 +18,7 @@ The page also caps frames in flight.
 import argparse
 import asyncio
 import io
+import json
 import logging
 import struct
 import time
@@ -35,6 +36,15 @@ from .detector import Detector
 log = logging.getLogger(__name__)
 
 HEADER = struct.Struct("<d")
+
+
+def _to_builtin(o):
+    """JSON fallback for numpy scalars/arrays from detectors."""
+    if hasattr(o, "item"):
+        return o.item()
+    if hasattr(o, "tolist"):
+        return o.tolist()
+    raise TypeError(f"{type(o).__name__} is not JSON serializable")
 
 
 def decode_message(data: bytes, index: int) -> Frame:
@@ -110,18 +120,23 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
                     frame = await asyncio.to_thread(decode_message, data, processed)
                     dets = await asyncio.to_thread(detector.detect, frame)
                     r = analyzer.process(frame, dets)
-                except Exception as e:  # a bad frame must not kill the session
-                    log.warning("frame failed: %r", e)
-                    await socket.send_json({"type": "error", "fatal": False, "message": str(e)})
+                    processed += 1
+                    msg = result_message(analyzer, r, (time.monotonic() - arrived) * 1000, queue.dropped, processed)
+                    text = json.dumps(msg, default=_to_builtin)
+                except Exception as e:  # a bad frame must not kill the session, and must be visible
+                    log.exception("frame failed")
+                    await socket.send_json({"type": "error", "fatal": False, "message": f"{type(e).__name__}: {e}"})
                     continue
-                processed += 1
                 for ev in r.events:
                     log.info("[%7.2fs] %s", ev.t, ev.text)
-                await socket.send_json(
-                    result_message(analyzer, r, (time.monotonic() - arrived) * 1000, queue.dropped, processed)
-                )
+                await socket.send_text(text)
+
+        def on_worker_done(t: asyncio.Task) -> None:
+            if not t.cancelled() and t.exception() is not None:
+                log.error("analysis stopped: %r", t.exception())
 
         task = asyncio.create_task(worker())
+        task.add_done_callback(on_worker_done)
         try:
             while True:
                 data = await socket.receive_bytes()
