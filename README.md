@@ -87,7 +87,7 @@ Why rules and not an LLM for the labels: once positions exist, these are a few d
 
 - **Teams**: torso crop → grass pixels removed → median colour → k-means with 3 clusters. The two biggest clusters are the teams; the small one (referees, keepers) and far-off colours get no team. Per-track majority vote stabilises it.
 - **Distances**: without calibration, metres are estimated from the median player height on screen (≈ 1.8 m), so thresholds survive zoom. For a fixed camera, pass a homography (`GroundMapper.from_points(image_pts, pitch_pts_m)`) for real pitch coordinates.
-- **Ball**: the most plausible detection near the last position; short gaps (≤ 1 s) are bridged; physically impossible jumps are rejected.
+- **Ball**: detected at 1280 px input (at 640 px a broadcast ball is ~4 px and invisible) with its own low confidence threshold (`--ball-conf`, default 0.05). Ball boxes bypass ByteTrack, which would otherwise drop them as too weak. Candidates must sit on grass and be 3-30% of the median player height, which removes ad-board logos, heads and shoes. The tracker then keeps the most plausible one near the last position, bridges short gaps (≤ 1 s) and rejects physically impossible jumps.
 
 ```bash
 pip install -e '.[football]'

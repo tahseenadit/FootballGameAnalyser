@@ -169,3 +169,31 @@ def test_resolve_device_falls_back_when_hardware_missing():
     assert resolve_device("cuda:0", mac) == "mps"
     assert resolve_device("mps", none) == "cpu"
     assert resolve_device("0", gpu) == "0" and resolve_device("cpu", gpu) == "cpu"
+
+
+def test_plausible_ball_rejects_off_pitch_and_wrong_size():
+    from PIL import ImageDraw
+
+    from videoanalyser.football.ball import plausible_ball
+
+    img = Image.new("RGB", (400, 300), (40, 140, 50))  # grass
+    d = ImageDraw.Draw(img)
+    d.rectangle((0, 0, 400, 60), fill=(230, 230, 230))  # advertising board / stands
+    ball = lambda x, y, r=4: Detection("ball", (x - r, y - r, x + r, y + r), 0.2)
+    assert plausible_ball(img, ball(200, 200), player_height_px=60)  # on grass, 8 px vs 60 px player
+    assert not plausible_ball(img, ball(200, 30), player_height_px=60)  # on the board
+    assert not plausible_ball(img, ball(200, 200, r=15), player_height_px=60)  # 30 px: a head or shoe
+    assert plausible_ball(img, ball(200, 200, r=15), player_height_px=None)  # no players yet: grass check only
+
+
+def test_analyzer_ignores_implausible_balls():
+    analyzer = FootballAnalyzer(cfg())
+    arr, dets = frame_at(0.0)
+    fake = Detection("ball", (600, 0, 610, 10), 0.9)  # high confidence, but in the top-left off the grass
+    img = Image.fromarray(arr)
+    from videoanalyser.football.analyzer import FootballAnalyzer as _A  # noqa: F401
+
+    from PIL import ImageDraw
+    ImageDraw.Draw(img).rectangle((560, 0, 650, 40), fill=(230, 230, 230))
+    r = analyzer.process(Frame(0, 0.0, img), dets + [fake])
+    assert r.ball is not None and r.ball.pixel != fake.center

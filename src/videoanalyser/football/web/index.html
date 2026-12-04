@@ -42,8 +42,8 @@
   <h1>⚽ FootballGameAnalyser · live</h1>
   <button id="toggle">Share a tab</button>
   <label>FPS <input id="fps" type="number" min="1" max="30" value="10"></label>
-  <label>Width <input id="width" type="number" min="320" max="1920" step="16" value="960"></label>
-  <label>JPEG <input id="quality" type="number" min="0.3" max="0.95" step="0.05" value="0.7"></label>
+  <label>Width <input id="width" type="number" min="320" max="1920" step="16" value="1280"></label>
+  <label>JPEG <input id="quality" type="number" min="0.3" max="0.95" step="0.05" value="0.85"></label>
   <span id="status">Not sharing</span>
 </header>
 <main>
@@ -62,6 +62,7 @@
       <span>Latency</span><b id="sLat">–</b>
       <span>Analysis FPS</span><b id="sFps">–</b>
       <span>Teams</span><b id="sTeams">learning…</b>
+      <span>Ball found</span><b id="sBall">–</b>
     </div>
     <div id="error"></div>
     <h2>Events</h2>
@@ -81,7 +82,7 @@ const LABEL_MS = 2500;
 const COLORS = { pass: "#4cc38a", dribble: "#f0b429", interception: "#ef5b5b" };
 
 let stream = null, ws = null, timer = null, t0 = 0, inFlight = 0, sent = 0;
-let last = null, banner = null, procTimes = [];
+let last = null, banner = null, procTimes = [], ballHits = [];
 
 function setStatus(s, isError = false) {
   $("status").textContent = s;
@@ -165,6 +166,8 @@ function onResult(r) {
   $("sLat").textContent = `${Math.round((now - t0) - r.t * 1000)} ms`;
   $("sFps").textContent = (procTimes.length / 2).toFixed(1);
   $("sTeams").textContent = r.teams_ready ? "ready" : "learning… (needs players in view)";
+  ballHits.push(r.ball_seen ? 1 : 0); if (ballHits.length > 50) ballHits.shift();
+  $("sBall").textContent = `${Math.round(100 * ballHits.reduce((a, b) => a + b, 0) / ballHits.length)}% of frames`;
   for (const e of r.events) addEvent(e);
 }
 

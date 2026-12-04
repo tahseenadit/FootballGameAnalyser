@@ -14,7 +14,9 @@ from PIL import Image
 from ..frame_queue import DropOldestQueue, QueueClosed
 from ..frames import Frame
 from ..sampler import FrameSampler
-from .ball import BallState, BallTracker
+import statistics
+
+from .ball import BallState, BallTracker, plausible_ball
 from .commentary import Commentator
 from .config import FootballConfig
 from .detector import Detector
@@ -52,7 +54,10 @@ class FootballAnalyzer:
         players = [d for d in detections if d.is_player]
         team_by_idx = self.teams.assign(frame.image, players)
         labelled = [(d, team_by_idx.get(i)) for i, d in enumerate(players)]
-        ball = self.ball.update(frame.timestamp, detections, self.mapper)
+        heights = [d.height for d in players]
+        ph = statistics.median(heights) if heights else None
+        balls = [d for d in detections if d.cls == "ball" and plausible_ball(frame.image, d, ph)]
+        ball = self.ball.update(frame.timestamp, balls, self.mapper)
         positions = [
             PlayerPos(d.track_id, team, self.mapper.to_ground(d.foot))
             for d, team in labelled

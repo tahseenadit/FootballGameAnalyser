@@ -68,12 +68,23 @@ class Detector(Protocol):
 
 
 class UltralyticsDetector:
+    """YOLO detection + ByteTrack for people; the ball bypasses the tracker.
+
+    The ball is tiny in broadcast footage (often < 10 px) and usually detected
+    with low confidence (0.1-0.5). ByteTrack only keeps confident, persistent
+    boxes, so tracking everything would silently drop the ball. Players and
+    referees therefore go through ByteTrack, while ball detections above
+    ``ball_conf`` are passed straight to ``BallTracker``, which adds its own
+    plausibility checks and temporal continuity.
+    """
+
     def __init__(
         self,
         weights: str = "yolo11m.pt",
         tracker: str = "bytetrack.yaml",
-        conf: float = 0.15,  # low: the ball is small and often low-confidence
-        imgsz: int = 1280,
+        player_conf: float = 0.25,
+        ball_conf: float = 0.05,
+        imgsz: int = 1280,  # the ball needs resolution: ~4 px at 640 is invisible
         device: str | None = None,  # None/"auto": CUDA, then Apple mps, then CPU
         warmup: bool = True,
     ) -> None:
@@ -82,32 +93,59 @@ class UltralyticsDetector:
         except ImportError as e:  # pragma: no cover - optional dependency
             raise RuntimeError("Detector needs ultralytics: pip install 'videoanalyser[football]'") from e
         self.model = YOLO(weights)
-        self.tracker, self.conf, self.imgsz = tracker, conf, imgsz
+        self.player_conf, self.ball_conf, self.imgsz = player_conf, ball_conf, imgsz
         self.device = resolve_device(device)
         names = self.model.names
         self.class_map = {i: _NAME_MAP[n.lower()] for i, n in names.items() if n.lower() in _NAME_MAP}
         if not any(v == "ball" for v in self.class_map.values()):
             raise ValueError(f"model {weights!r} has no ball class: {names}")
-        log.info("detector %s on device %s", weights, self.device)
+        self._tracker = self._make_tracker(tracker)
+        log.info("detector %s on device %s (imgsz %d)", weights, self.device, imgsz)
         if warmup:  # surface setup problems now, not on every frame
             self.model.predict(np.zeros((64, 64, 3), np.uint8), imgsz=64, device=self.device, verbose=False)
 
+    @staticmethod
+    def _make_tracker(tracker: str):
+        from ultralytics.trackers.byte_tracker import BYTETracker
+        from ultralytics.utils import YAML, IterableSimpleNamespace
+        from ultralytics.utils.checks import check_yaml
+
+        cfg = IterableSimpleNamespace(**YAML.load(check_yaml(tracker)))
+        return BYTETracker(args=cfg)
+
     def detect(self, frame: Frame) -> list[Detection]:
-        res = self.model.track(
-            np.asarray(frame.image.convert("RGB"))[:, :, ::-1],  # ultralytics expects BGR arrays
-            persist=True,
-            tracker=self.tracker,
-            conf=self.conf,
+        bgr = np.ascontiguousarray(np.asarray(frame.image.convert("RGB"))[:, :, ::-1])
+        res = self.model.predict(
+            bgr,
+            conf=min(self.ball_conf, 0.1),  # 0.1: ByteTrack's low-score association uses weak boxes too
             imgsz=self.imgsz,
             classes=list(self.class_map),
             device=self.device,
             verbose=False,
         )[0]
-        out: list[Detection] = []
         boxes = res.boxes
-        if boxes is None:
-            return out
-        ids = boxes.id.int().tolist() if boxes.id is not None else [None] * len(boxes)
-        for xyxy, c, cls, tid in zip(boxes.xyxy.tolist(), boxes.conf.tolist(), boxes.cls.int().tolist(), ids):
-            out.append(Detection(self.class_map[cls], tuple(xyxy), float(c), tid))
+        if boxes is None or len(boxes) == 0:
+            self._tracker.update(_empty_boxes(res), bgr)
+            return []
+        kinds = [self.class_map[c] for c in boxes.cls.int().tolist()]
+        confs = boxes.conf.tolist()
+        ball_idx = [i for i, k in enumerate(kinds) if k == "ball" and confs[i] >= self.ball_conf]
+        people_idx = [i for i, k in enumerate(kinds) if k != "ball" and confs[i] >= 0.1]
+
+        out: list[Detection] = []
+        people = res[people_idx] if people_idx else None
+        det = people.boxes.cpu().numpy() if people is not None else _empty_boxes(res)
+        tracks = self._tracker.update(det, bgr)
+        for row in tracks:  # x1, y1, x2, y2, track_id, score, cls, idx
+            x1, y1, x2, y2, tid, score, cls = row[:7]
+            if score < self.player_conf * 0.5:
+                continue
+            out.append(Detection(self.class_map[int(cls)], (x1, y1, x2, y2), float(score), int(tid)))
+        xyxy = boxes.xyxy.tolist()
+        for i in ball_idx:
+            out.append(Detection("ball", tuple(xyxy[i]), float(confs[i]), None))
         return out
+
+
+def _empty_boxes(res):
+    return res[[]].boxes.cpu().numpy()
