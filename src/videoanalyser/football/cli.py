@@ -1,0 +1,75 @@
+"""videoanalyser-football: detect passes, dribbles and interceptions in a match video."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import sys
+
+from ..config import SamplerConfig
+from ..sampler import VideoFileSource
+from .analyzer import run_football
+from .config import EventThresholds, FootballConfig
+from .overlay import VideoWriter, to_json, to_webvtt
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="videoanalyser-football", description=__doc__)
+    p.add_argument("source", help="video file, camera index or stream URL")
+    p.add_argument("--weights", default="yolo11m.pt", help="YOLO weights (football-specific weights work best)")
+    p.add_argument("--fps", type=float, default=10.0)
+    p.add_argument("--width", type=int, default=1280)
+    p.add_argument("--realtime", action="store_true", help="live mode: drop stale frames to stay current")
+    p.add_argument("--max-frames", type=int, default=None)
+    p.add_argument("--device", default=None)
+    p.add_argument("--out-video", help="write annotated video (mp4)")
+    p.add_argument("--out-vtt", help="write events as WebVTT captions for a web player")
+    p.add_argument("--out-json", help="write events as JSON")
+    p.add_argument("--commentary", action="store_true", help="LLM commentary via an OpenAI-compatible server")
+    p.add_argument("--base-url", default="http://localhost:8000/v1")
+    p.add_argument("--llm-model", default="Qwen/Qwen2.5-1.5B-Instruct")
+    for f, v in vars(EventThresholds()).items():
+        p.add_argument("--" + f.replace("_", "-"), type=float, default=v)
+    a = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+    from .detector import UltralyticsDetector
+
+    th = EventThresholds(**{f: getattr(a, f) for f in vars(EventThresholds())})
+    cfg = FootballConfig(sampler=SamplerConfig(a.fps, a.width, None, a.realtime, a.max_frames), thresholds=th)
+    detector = UltralyticsDetector(a.weights, device=a.device)
+    writer = VideoWriter(a.out_video, a.fps) if a.out_video else None
+    source = VideoFileSource(int(a.source) if a.source.isdigit() else a.source)
+
+    async def go():
+        commentator = None
+        if a.commentary:
+            from ..backends import OpenAICompatibleBackend
+            from .commentary import Commentator
+
+            backend = OpenAICompatibleBackend(base_url=a.base_url, model=a.llm_model)
+            commentator = Commentator(backend)
+            async with backend:
+                return await run_football(source, detector, cfg, writer=writer, commentator=commentator)
+        return await run_football(source, detector, cfg, writer=writer)
+
+    report = asyncio.run(go())
+    if a.out_vtt:
+        with open(a.out_vtt, "w") as f:
+            f.write(to_webvtt(report.events, cfg.event_display_s))
+    if a.out_json:
+        with open(a.out_json, "w") as f:
+            f.write(to_json(report.events))
+    summary = {k: v for k, v in report.to_dict().items() if k != "events"}
+    counts: dict[str, int] = {}
+    for e in report.events:
+        counts[e.kind.value] = counts.get(e.kind.value, 0) + 1
+    json.dump({**summary, "event_counts": counts}, sys.stdout, indent=2)
+    print()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

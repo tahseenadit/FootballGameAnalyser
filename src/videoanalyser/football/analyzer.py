@@ -1,0 +1,144 @@
+"""Per-frame analysis (sync, testable) and the async real-time runner."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Awaitable, Callable, Iterable
+
+import numpy as np
+from PIL import Image
+
+from ..frame_queue import DropOldestQueue, QueueClosed
+from ..frames import Frame
+from ..sampler import FrameSampler
+from .ball import BallState, BallTracker
+from .commentary import Commentator
+from .config import FootballConfig
+from .detector import Detector
+from .events import Event, PlayerPos, PossessionDetector
+from .geometry import GroundMapper
+from .overlay import VideoWriter, draw_frame
+from .teams import TeamClassifier
+from .types import Detection
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class FrameResult:
+    frame: Frame
+    players: list[tuple[Detection, str | None]]
+    ball: BallState | None
+    events: list[Event]
+    holder_id: int | None
+
+
+class FootballAnalyzer:
+    """detections -> teams -> ground positions -> ball -> possession events."""
+
+    def __init__(self, cfg: FootballConfig | None = None, mapper: GroundMapper | None = None,
+                 teams: TeamClassifier | None = None) -> None:
+        self.cfg = cfg or FootballConfig()
+        self.mapper = mapper or GroundMapper(player_height_m=self.cfg.player_height_m)
+        self.teams = teams or TeamClassifier(warmup=self.cfg.team_warmup_samples)
+        self.ball = BallTracker(max_gap_s=self.cfg.ball_max_gap_s)
+        self.possession = PossessionDetector(self.cfg.thresholds)
+
+    def process(self, frame: Frame, detections: list[Detection]) -> FrameResult:
+        self.mapper.update_scale(detections)
+        players = [d for d in detections if d.is_player]
+        team_by_idx = self.teams.assign(frame.image, players)
+        labelled = [(d, team_by_idx.get(i)) for i, d in enumerate(players)]
+        ball = self.ball.update(frame.timestamp, detections, self.mapper)
+        positions = [
+            PlayerPos(d.track_id, team, self.mapper.to_ground(d.foot))
+            for d, team in labelled
+            if team is not None and d.track_id is not None
+        ]
+        events = self.possession.update(frame.timestamp, positions, ball) if self.mapper.ready else []
+        holder = self.possession.holder.player.track_id if self.possession.holder else None
+        return FrameResult(frame, labelled, ball, events, holder)
+
+
+@dataclass
+class FootballReport:
+    frames_sampled: int
+    frames_dropped: int
+    events: list[Event]
+    commentary: list[tuple[float, str]] = field(default_factory=list)
+    wall_time_s: float = 0.0
+
+    def to_dict(self) -> dict:
+        return {
+            "frames_sampled": self.frames_sampled,
+            "frames_dropped": self.frames_dropped,
+            "wall_time_s": round(self.wall_time_s, 3),
+            "events": [e.to_dict() for e in self.events],
+            "commentary": [{"t": round(t, 3), "text": x} for t, x in self.commentary],
+        }
+
+
+async def run_football(
+    source: Iterable[tuple[float, np.ndarray]],
+    detector: Detector,
+    cfg: FootballConfig | None = None,
+    analyzer: FootballAnalyzer | None = None,
+    writer: VideoWriter | None = None,
+    commentator: Commentator | None = None,
+    on_event: Callable[[Event], Awaitable[None] | None] | None = None,
+) -> FootballReport:
+    """sampler -> drop-oldest queue -> detector/tracker -> analyzer -> events (+ overlay video)."""
+    cfg = cfg or FootballConfig()
+    analyzer = analyzer or FootballAnalyzer(cfg)
+    queue: DropOldestQueue[Frame] = DropOldestQueue(cfg.queue_size)
+    producer = asyncio.create_task(FrameSampler(source, cfg.sampler).produce(queue))
+    labels: list[tuple[str, float]] = []  # (text, visible until)
+    comments: list[tuple[float, str]] = []
+    pending: set[asyncio.Task] = set()
+    t0 = time.monotonic()
+
+    async def add_comment(ev: Event) -> None:
+        text = await commentator.comment(ev, analyzer.possession.events)
+        if text:
+            comments.append((ev.t, text))
+            labels.append((text, ev.t + cfg.event_display_s))
+
+    try:
+        while True:
+            try:
+                frame = await queue.get()
+            except QueueClosed:
+                break
+            detections = await asyncio.to_thread(detector.detect, frame)
+            r = analyzer.process(frame, detections)
+            for ev in r.events:
+                log.info("[%7.2fs] %s", ev.t, ev.text)
+                labels.append((ev.text, ev.t + cfg.event_display_s))
+                if on_event is not None:
+                    res = on_event(ev)
+                    if asyncio.iscoroutine(res):
+                        await res
+                if commentator is not None:
+                    task = asyncio.create_task(add_comment(ev))
+                    pending.add(task)
+                    task.add_done_callback(pending.discard)
+            if writer is not None:
+                labels[:] = [(x, until) for x, until in labels if until >= frame.timestamp]
+                img: Image.Image = draw_frame(
+                    frame.image, r.players, r.ball.pixel if r.ball else None,
+                    [x for x, _ in labels], analyzer.teams.team_color, r.holder_id,
+                )
+                await asyncio.to_thread(writer.write, img)
+        await producer
+        if pending:
+            await asyncio.gather(*pending)
+    finally:
+        if not producer.done():
+            producer.cancel()
+        if writer is not None:
+            writer.close()
+    return FootballReport(queue.put_count, queue.dropped, list(analyzer.possession.events),
+                          sorted(comments), time.monotonic() - t0)
