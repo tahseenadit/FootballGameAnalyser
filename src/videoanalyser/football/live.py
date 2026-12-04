@@ -1,0 +1,160 @@
+"""Live browser demo: share a tab or window, get passes / dribbles / interceptions drawn on it.
+
+The browser captures the shared screen (getDisplayMedia), sends JPEG frames over
+a WebSocket, and draws the boxes and event labels it gets back. Nothing is
+recorded or stored.
+
+Wire format, browser -> server (binary): 8-byte little-endian float64
+timestamp in seconds since sharing started, then the JPEG bytes.
+Server -> browser (JSON): {"type": "result", "t", "w", "h", "players", "ball",
+"holder", "events", "latency_ms", "dropped", "processed"}.
+
+Real time: each connection has a drop-oldest queue of size 1, so if detection
+is slower than the frame rate the server always works on the newest frame.
+The page also caps frames in flight.
+"""
+
+
+import argparse
+import asyncio
+import io
+import logging
+import struct
+import time
+from importlib import resources
+from typing import Callable
+
+from PIL import Image
+
+from ..frame_queue import DropOldestQueue, QueueClosed
+from ..frames import Frame
+from .analyzer import FootballAnalyzer
+from .config import EventThresholds, FootballConfig
+from .detector import Detector
+
+log = logging.getLogger(__name__)
+
+HEADER = struct.Struct("<d")
+
+
+def decode_message(data: bytes, index: int) -> Frame:
+    if len(data) <= HEADER.size:
+        raise ValueError("frame message too short")
+    (t,) = HEADER.unpack_from(data)
+    img = Image.open(io.BytesIO(data[HEADER.size:]))
+    img.load()
+    return Frame(index=index, timestamp=float(t), image=img.convert("RGB"))
+
+
+def result_message(analyzer: FootballAnalyzer, r, latency_ms: float, dropped: int, processed: int) -> dict:
+    teams = analyzer.teams
+    return {
+        "type": "result",
+        "t": r.frame.timestamp,
+        "w": r.frame.width,
+        "h": r.frame.height,
+        "players": [
+            {
+                "bbox": [round(v, 1) for v in d.bbox],
+                "id": d.track_id,
+                "team": team,
+                "color": "#%02x%02x%02x" % teams.team_color(team),
+            }
+            for d, team in r.players
+        ],
+        "ball": [round(v, 1) for v in r.ball.pixel] if r.ball else None,
+        "ball_seen": bool(r.ball and r.ball.observed),
+        "holder": r.holder_id,
+        "teams_ready": teams.fitted,
+        "events": [e.to_dict() for e in r.events],
+        "latency_ms": round(latency_ms, 1),
+        "dropped": dropped,
+        "processed": processed,
+    }
+
+
+def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | None = None):
+    from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+    from fastapi.responses import HTMLResponse
+
+    cfg = cfg or FootballConfig()
+    app = FastAPI(title="FootballGameAnalyser live")
+    page = resources.files(__package__).joinpath("web/index.html").read_text()
+
+    @app.get("/")
+    async def index() -> HTMLResponse:
+        return HTMLResponse(page)
+
+    @app.websocket("/ws")
+    async def ws(socket: WebSocket) -> None:
+        await socket.accept()
+        detector = await asyncio.to_thread(detector_factory)  # one tracker state per viewer
+        analyzer = FootballAnalyzer(cfg)
+        queue: DropOldestQueue[tuple[bytes, float]] = DropOldestQueue(1)
+        received = 0
+
+        async def worker() -> None:
+            processed = 0
+            while True:
+                try:
+                    data, arrived = await queue.get()
+                except QueueClosed:
+                    return
+                try:
+                    frame = await asyncio.to_thread(decode_message, data, processed)
+                    dets = await asyncio.to_thread(detector.detect, frame)
+                    r = analyzer.process(frame, dets)
+                except Exception as e:  # a bad frame must not kill the session
+                    log.warning("frame failed: %r", e)
+                    await socket.send_json({"type": "error", "message": str(e)})
+                    continue
+                processed += 1
+                for ev in r.events:
+                    log.info("[%7.2fs] %s", ev.t, ev.text)
+                await socket.send_json(
+                    result_message(analyzer, r, (time.monotonic() - arrived) * 1000, queue.dropped, processed)
+                )
+
+        task = asyncio.create_task(worker())
+        try:
+            while True:
+                data = await socket.receive_bytes()
+                received += 1
+                await queue.put((data, time.monotonic()))
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await queue.close()
+            task.cancel()
+            log.info("viewer left: %d frames received, %d dropped", received, queue.dropped)
+
+    return app
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="videoanalyser-live", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--weights", default="yolo11n.pt", help="YOLO weights; use a GPU for bigger models")
+    p.add_argument("--imgsz", type=int, default=960)
+    p.add_argument("--device", default=None)
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
+    for f, v in vars(EventThresholds()).items():
+        p.add_argument("--" + f.replace("_", "-"), type=float, default=v)
+    a = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+    import uvicorn
+
+    from .detector import UltralyticsDetector
+
+    th = EventThresholds(**{f: getattr(a, f) for f in vars(EventThresholds())})
+    app = create_app(lambda: UltralyticsDetector(a.weights, imgsz=a.imgsz, device=a.device),
+                     FootballConfig(thresholds=th))
+    print(f"\n  Open http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port} in Chrome or Edge\n")
+    uvicorn.run(app, host=a.host, port=a.port, log_level="warning")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

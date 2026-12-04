@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FootballGameAnalyser · live</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; --bg:#0f1214; --panel:#171b1e; --line:#2a3035; --text:#e6e8ea; --muted:#8a949c;
+          --pass:#4cc38a; --dribble:#f0b429; --interception:#ef5b5b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; gap:12px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  h1 { font-size:15px; margin:0 12px 0 0; font-weight:600; }
+  button { background:#2b6cb0; color:white; border:0; padding:7px 14px; border-radius:6px; font-weight:600; cursor:pointer; }
+  button.stop { background:#9b2c2c; }
+  label { color:var(--muted); display:flex; gap:6px; align-items:center; }
+  input, select { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:4px; padding:3px 6px; width:70px; }
+  main { display:grid; grid-template-columns: 1fr 300px; gap:12px; padding:12px; height:calc(100vh - 54px); }
+  #stage { position:relative; background:black; border-radius:8px; overflow:hidden; display:flex; align-items:center; justify-content:center; }
+  #view { max-width:100%; max-height:100%; }
+  #hint { position:absolute; color:var(--muted); text-align:center; padding:24px; max-width:520px; }
+  #banner { position:absolute; top:16px; left:50%; transform:translateX(-50%); padding:8px 18px; border-radius:8px;
+            font-size:20px; font-weight:700; background:rgba(0,0,0,.75); display:none; white-space:nowrap; }
+  aside { background:var(--panel); border-radius:8px; padding:12px; overflow:auto; display:flex; flex-direction:column; gap:12px; }
+  .stats { display:grid; grid-template-columns:1fr 1fr; gap:6px 10px; font-variant-numeric:tabular-nums; }
+  .stats span { color:var(--muted); }
+  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:0; }
+  #feed { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:6px; }
+  #feed li { padding:6px 8px; border-left:3px solid var(--line); background:#1d2226; border-radius:4px; }
+  #feed li time { color:var(--muted); font-size:12px; margin-right:6px; }
+  .pass { border-color:var(--pass) !important; } .dribble { border-color:var(--dribble) !important; }
+  .interception { border-color:var(--interception) !important; }
+  #status { color:var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>⚽ FootballGameAnalyser · live</h1>
+  <button id="toggle">Share a tab</button>
+  <label>FPS <input id="fps" type="number" min="1" max="30" value="10"></label>
+  <label>Width <input id="width" type="number" min="320" max="1920" step="16" value="960"></label>
+  <label>JPEG <input id="quality" type="number" min="0.3" max="0.95" step="0.05" value="0.7"></label>
+  <span id="status">Not sharing</span>
+</header>
+<main>
+  <div id="stage">
+    <canvas id="view"></canvas>
+    <div id="hint">Click <b>Share a tab</b> and pick the tab or window where the match is playing.
+      Frames are sent to the local analyser; boxes and pass / dribble / interception labels appear here.
+      Nothing is recorded.</div>
+    <div id="banner"></div>
+  </div>
+  <aside>
+    <div class="stats">
+      <span>Sent</span><b id="sSent">0</b>
+      <span>Processed</span><b id="sProc">0</b>
+      <span>Dropped (server)</span><b id="sDrop">0</b>
+      <span>Latency</span><b id="sLat">–</b>
+      <span>Analysis FPS</span><b id="sFps">–</b>
+      <span>Teams</span><b id="sTeams">learning…</b>
+    </div>
+    <h2>Events</h2>
+    <ul id="feed"></ul>
+  </aside>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const view = $("view"), ctx = view.getContext("2d");
+const grab = document.createElement("canvas"), gctx = grab.getContext("2d");
+const video = document.createElement("video");
+video.muted = true; video.playsInline = true;
+
+const MAX_IN_FLIGHT = 2;          // client-side cap; the server also drops stale frames
+const LABEL_MS = 2500;
+const COLORS = { pass: "#4cc38a", dribble: "#f0b429", interception: "#ef5b5b" };
+
+let stream = null, ws = null, timer = null, t0 = 0, inFlight = 0, sent = 0;
+let last = null, banner = null, procTimes = [];
+
+function setStatus(s) { $("status").textContent = s; }
+
+async function start() {
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: false });
+  } catch (e) { setStatus("Sharing cancelled"); return; }
+  video.srcObject = stream;
+  await video.play();
+  stream.getVideoTracks()[0].addEventListener("ended", stop);
+  $("hint").style.display = "none";
+  $("toggle").textContent = "Stop"; $("toggle").classList.add("stop");
+  connect();
+  requestAnimationFrame(render);
+}
+
+function connect() {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => {
+    setStatus("Connected · loading model…");
+    t0 = performance.now(); inFlight = 0;
+    timer = setInterval(sendFrame, 1000 / Math.max(1, +$("fps").value));
+  };
+  ws.onmessage = (m) => onResult(JSON.parse(m.data));
+  ws.onclose = () => { if (stream) setStatus("Disconnected from analyser"); clearInterval(timer); };
+  ws.onerror = () => setStatus("Cannot reach the analyser server");
+}
+
+function stop() {
+  clearInterval(timer); timer = null;
+  if (ws) { ws.close(); ws = null; }
+  if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+  $("toggle").textContent = "Share a tab"; $("toggle").classList.remove("stop");
+  setStatus("Not sharing");
+}
+
+function sendFrame() {
+  if (!ws || ws.readyState !== WebSocket.OPEN || !video.videoWidth) return;
+  if (inFlight >= MAX_IN_FLIGHT) return;          // skip instead of queueing: stay live
+  const w = Math.min(+$("width").value, video.videoWidth);
+  const h = Math.round(video.videoHeight * w / video.videoWidth);
+  grab.width = w; grab.height = h;
+  gctx.drawImage(video, 0, 0, w, h);
+  const t = (performance.now() - t0) / 1000;
+  inFlight++;
+  grab.toBlob(async (blob) => {
+    if (!blob || !ws || ws.readyState !== WebSocket.OPEN) { inFlight--; return; }
+    const head = new ArrayBuffer(8);
+    new DataView(head).setFloat64(0, t, true);
+    ws.send(await new Blob([head, blob]).arrayBuffer());
+    $("sSent").textContent = ++sent;
+  }, "image/jpeg", +$("quality").value);
+}
+
+function onResult(r) {
+  if (r.type === "error") { console.warn(r.message); inFlight = Math.max(0, inFlight - 1); return; }
+  inFlight = Math.max(0, inFlight - 1);
+  // The server keeps only the newest frame, so frames it dropped never get a reply.
+  // Reset the counter when replies show we are ahead of the server.
+  if (r.dropped > (last ? last.dropped : 0)) inFlight = 0;
+  last = r;
+  const now = performance.now();
+  procTimes.push(now); procTimes = procTimes.filter((x) => now - x < 2000);
+  setStatus("Live");
+  $("sProc").textContent = r.processed;
+  $("sDrop").textContent = r.dropped;
+  $("sLat").textContent = `${Math.round((now - t0) - r.t * 1000)} ms`;
+  $("sFps").textContent = (procTimes.length / 2).toFixed(1);
+  $("sTeams").textContent = r.teams_ready ? "ready" : "learning…";
+  for (const e of r.events) addEvent(e);
+}
+
+function addEvent(e) {
+  banner = { e, until: performance.now() + LABEL_MS };
+  const li = document.createElement("li");
+  li.className = e.kind;
+  li.innerHTML = `<time>${e.t.toFixed(1)}s</time>`;
+  li.append(document.createTextNode(e.text));
+  $("feed").prepend(li);
+  while ($("feed").children.length > 50) $("feed").lastChild.remove();
+}
+
+function render() {
+  if (!stream) return;
+  if (video.videoWidth) {
+    if (view.width !== video.videoWidth) { view.width = video.videoWidth; view.height = video.videoHeight; }
+    ctx.drawImage(video, 0, 0);
+    if (last) drawResult(last);
+  }
+  const b = $("banner");
+  if (banner && performance.now() < banner.until) {
+    b.style.display = "block"; b.textContent = banner.e.text; b.style.color = COLORS[banner.e.kind] || "#fff";
+  } else { b.style.display = "none"; }
+  requestAnimationFrame(render);
+}
+
+function drawResult(r) {
+  const s = view.width / r.w;          // results are in sent-frame pixels
+  ctx.lineWidth = Math.max(2, 2 * s);
+  ctx.font = `${Math.round(12 * s)}px system-ui`;
+  for (const p of r.players) {
+    const [x1, y1, x2, y2] = p.bbox.map((v) => v * s);
+    ctx.strokeStyle = p.team ? p.color : "rgba(255,255,255,.8)";
+    ctx.lineWidth = (p.id !== null && p.id === r.holder ? 4 : 2) * Math.max(1, s / 1.5);
+    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    ctx.fillStyle = ctx.strokeStyle;
+    ctx.fillText(`${p.team ?? "?"}${p.id !== null ? "#" + p.id : ""}`, x1, y1 - 4);
+  }
+  if (r.ball) {
+    ctx.strokeStyle = r.ball_seen ? "#ffffff" : "rgba(255,255,255,.4)";
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(r.ball[0] * s, r.ball[1] * s, 9 * s, 0, Math.PI * 2); ctx.stroke();
+  }
+}
+
+$("toggle").onclick = () => (stream ? stop() : start());
+if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+  $("hint").textContent = "This browser cannot share a tab. Use Chrome or Edge on desktop, via http://localhost.";
+}
+</script>
+</body>
+</html>
