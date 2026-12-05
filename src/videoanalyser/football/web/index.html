@@ -43,7 +43,9 @@
 <header>
   <h1>⚽ FootballGameAnalyser · live</h1>
   <button id="toggle">Share a tab</button>
-  <label>FPS <input id="fps" type="number" min="1" max="30" value="10"></label>
+  <label title="Frames analysed per second. Auto sends as many as your computer can analyse.">FPS
+    <select id="fps"><option value="auto" selected>Auto</option><option>5</option><option>10</option>
+      <option>15</option><option>20</option><option>25</option></select></label>
   <label>Width <input id="width" type="number" min="320" max="1920" step="16" value="1280"></label>
   <label>JPEG <input id="quality" type="number" min="0.3" max="0.95" step="0.05" value="0.85"></label>
   <label title="Show the video this many seconds late, with labels in sync. 0 = live, labels may lag.">Delay s <input id="delay" type="number" min="0" max="30" step="1" value="6"></label>
@@ -86,7 +88,9 @@ const COLORS = { pass: "#4cc38a", dribble: "#f0b429", interception: "#ef5b5b" };
 
 // Settings are read when sharing starts.
 let S = { fps: 10, width: 1280, quality: 0.85, delay: 6 };
-let stream = null, ws = null, timer = null, t0 = 0, inFlight = 0, sent = 0, tick = 0;
+let stream = null, ws = null, timer = null, t0 = 0, inFlight = 0, sent = 0;
+const CAPTURE_FPS = 25, MAX_FPS = 25;
+let rate = 10, lastSentT = -1, rateTimer = null, procCountAtAdjust = 0;
 let maxInFlight = 2;
 let last = null, banner = null, procTimes = [], ballHits = [], errorCount = 0;
 // Delayed view: captured frames (t, blob) and analysis results by frame time.
@@ -107,7 +111,8 @@ function showError(r) {
 const nowS = () => (performance.now() - t0) / 1000;
 
 async function start() {
-  S = { fps: Math.max(1, +$("fps").value), width: +$("width").value, quality: +$("quality").value,
+  const auto = $("fps").value === "auto";
+  S = { auto, fps: auto ? MAX_FPS : Math.max(1, +$("fps").value), width: +$("width").value, quality: +$("quality").value,
         delay: Math.max(0, +$("delay").value) };
   try {
     stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: false });
@@ -120,6 +125,7 @@ async function start() {
   frames = []; results = []; pendingEvents = []; shownFrame = null; last = null; banner = null;
   // With a delay the server may build a backlog up to (most of) the delay.
   maxInFlight = S.delay > 0 ? Math.max(2, Math.round(S.delay * S.fps * 0.8)) : 2;
+  rate = S.auto ? 10 : S.fps; lastSentT = -1;
   connect();
   requestAnimationFrame(render);
 }
@@ -131,18 +137,28 @@ function connect() {
   ws.onopen = () => {
     errorCount = 0; $("error").style.display = "none";
     setStatus("Connected · loading model…");
-    t0 = performance.now(); inFlight = 0; tick = 0;
-    // In delayed mode capture at 2x the analysis rate for smoother playback; every 2nd frame is analysed.
-    const captureFps = S.delay > 0 ? S.fps * 2 : S.fps;
-    timer = setInterval(capture, 1000 / captureFps);
+    t0 = performance.now(); inFlight = 0;
+    // Capture at a smooth display rate; analyse a subset of frames at `rate` (fixed, or adapted in Auto).
+    timer = setInterval(capture, 1000 / CAPTURE_FPS);
+    if (S.auto && S.delay > 0) { procCountAtAdjust = 0; rateTimer = setInterval(adjustRate, 2000); }
   };
   ws.onmessage = (m) => onResult(JSON.parse(m.data));
   ws.onclose = () => { if (stream && !$("status").classList.contains("error")) setStatus("Disconnected from analyser"); clearInterval(timer); };
   ws.onerror = () => setStatus("Cannot reach the analyser server");
 }
 
+// Auto rate in the delayed view: grow while the server keeps up, back off to its real speed when a backlog builds.
+function adjustRate() {
+  const done = last ? last.processed : 0;
+  const measured = (done - procCountAtAdjust) / 2;
+  procCountAtAdjust = done;
+  if (inFlight > Math.max(3, rate * 0.5)) rate = Math.max(2, measured * 0.9);
+  else if (inFlight <= 2) rate = Math.min(MAX_FPS, rate + 2);
+}
+
 function stop() {
   clearInterval(timer); timer = null;
+  clearInterval(rateTimer); rateTimer = null;
   if (ws) { ws.close(); ws = null; }
   if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
   $("toggle").textContent = "Share a tab"; $("toggle").classList.remove("stop");
@@ -152,15 +168,18 @@ function stop() {
 
 function capture() {
   if (!ws || ws.readyState !== WebSocket.OPEN || !video.videoWidth) return;
-  const analyse = S.delay > 0 ? (tick++ % 2 === 0) : true;
-  if (S.delay === 0 && inFlight >= maxInFlight) return;      // live: skip instead of queueing
+  const tNow = nowS();
+  // Live + Auto: send whenever the server is free. Otherwise: send when the next frame is due at `rate`.
+  const due = (S.auto && S.delay === 0) || tNow - lastSentT >= 1 / rate - 0.005;
+  const analyse = due && inFlight < maxInFlight;
+  if (S.delay === 0 && !analyse) return;      // live: nothing to show later, skip the capture
   const w = Math.min(S.width, video.videoWidth);
   const h = Math.round(video.videoHeight * w / video.videoWidth);
   grab.width = w; grab.height = h;
   gctx.drawImage(video, 0, 0, w, h);
-  const t = nowS();
-  const send = analyse && inFlight < maxInFlight;
-  if (send) inFlight++;
+  const t = tNow;
+  const send = analyse;
+  if (send) { inFlight++; lastSentT = t; }
   grab.toBlob(async (blob) => {
     if (!blob) { if (send) inFlight--; return; }
     if (S.delay > 0) frames.push({ t, blob });
@@ -186,7 +205,7 @@ function onResult(r) {
   $("sProc").textContent = r.processed;
   $("sDrop").textContent = r.dropped;
   $("sLat").textContent = `${lag.toFixed(1)} s` + (S.delay > 0 && lag > S.delay ? " ⚠ slower than the delay" : "");
-  $("sFps").textContent = (procTimes.length / 2).toFixed(1);
+  $("sFps").textContent = (procTimes.length / 2).toFixed(1) + (S.auto && S.delay > 0 ? ` (target ${rate.toFixed(0)})` : "");
   $("sTeams").textContent = r.teams_ready ? "ready" : "learning… (needs players in view)";
   ballHits.push(r.ball_seen ? 1 : 0); if (ballHits.length > 50) ballHits.shift();
   $("sBall").textContent = `${Math.round(100 * ballHits.reduce((a, b) => a + b, 0) / ballHits.length)}% of frames`;

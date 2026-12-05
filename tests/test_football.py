@@ -251,3 +251,21 @@ def test_quick_rules_single_frame_flicker_is_ignored():
         p = PlayerPos(5, "B", (0.0, 0.0)) if i == 6 else PlayerPos(1, "A", (0.0, 0.0))
         out += d.update(t, [p], ball(t, 0.3))
     assert out == []  # opponent "owned" the ball for one frame only
+
+
+def test_ball_focus_window_follows_hint_and_falls_back_when_lost():
+    from videoanalyser.football.detector import UltralyticsDetector
+
+    d = UltralyticsDetector.__new__(UltralyticsDetector)  # no model needed for the window logic
+    d.focus_size, d.reacquire_after = 640, 3
+    d._hint, d._vel, d._lost = None, (0.0, 0.0), 3
+    d.hint_ball((700.0, 250.0))
+    assert d._focus_window(1280, 716) == (380, 0, 1020, 640)  # centred on x, clamped to the frame in y
+    d.hint_ball((720.0, 250.0))  # moving right ~20 px/frame -> window leads the ball
+    x0, _, x1, _ = d._focus_window(1280, 716)
+    assert x0 + 320 > 720 and x1 - x0 == 640
+    d.hint_ball((1270.0, 700.0))
+    assert d._focus_window(1280, 716)[2:] == (1280, 716)  # never outside the frame
+    for _ in range(3):
+        d.hint_ball(None)
+    assert d._lost >= d.reacquire_after  # next detect() does a full-frame search

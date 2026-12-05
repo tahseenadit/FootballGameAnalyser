@@ -131,6 +131,8 @@ videoanalyser-live                       # picks CUDA, then Apple mps, then CPU;
 # open http://localhost:8000 in Chrome or Edge -> "Share a tab" -> pick the match tab
 ```
 
+**Speed.** YOLO is ~90% of the time per frame. While the ball is being followed, the detector runs players on the whole frame at 640 px plus a 640 px window of the full-resolution frame around where the ball is expected (half the work of a 1280 px pass, same detail on the ball). It falls back to a full 1280 px search when the ball is lost for 3 frames (`--no-ball-focus` to always search). On NVIDIA GPUs it uses FP16, and on GPUs / Apple Silicon both images go in one batched call. The page's **FPS = Auto** (default) sends as many frames as the server can analyse, up to 25 per second.
+
 **Delayed view (default 6 s, "Delay s" field).** The page shows the shared video a few seconds late and draws each frame's boxes and each event exactly when the delayed video reaches it, so labels are in sync even when the analysis is slower than real time. The server gets that many seconds of backlog to work through instead of dropping frames, and the quick rules see every analysed frame. Set the delay to 0 for the old live mode (current video, labels slightly behind).
 
 How it works: the page captures the shared tab with `getDisplayMedia`, downsizes each frame (default 960 px, 10 FPS, JPEG 0.7) and sends it over a WebSocket to the local server, which runs the detector, team classifier and possession rules and sends back boxes, ball, holder and new events. The page draws them over the shared video and lists events on the side. Nothing is recorded or stored.

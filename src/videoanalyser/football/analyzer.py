@@ -78,6 +78,13 @@ class FootballAnalyzer:
         return FrameResult(frame, labelled, ball, events, holder)
 
 
+def feed_back(detector, r: FrameResult) -> None:
+    """Tell a detector that supports it where the ball was confirmed (steers its ball window)."""
+    hint = getattr(detector, "hint_ball", None)
+    if hint is not None:
+        hint(r.ball.pixel if r.ball is not None and r.ball.observed else None)
+
+
 @dataclass
 class FootballReport:
     frames_sampled: int
@@ -129,6 +136,7 @@ async def run_football(
                 break
             detections = await asyncio.to_thread(detector.detect, frame)
             r = analyzer.process(frame, detections)
+            feed_back(detector, r)
             for ev in r.events:
                 log.info("[%7.2fs] %s", ev.t, ev.text)
                 labels.append((ev.text, ev.t + cfg.event_display_s))
