@@ -77,14 +77,22 @@ class UltralyticsDetector:
     ``ball_conf`` are passed straight to ``BallTracker``, which adds its own
     plausibility checks and temporal continuity.
 
-    Speed ("ball focus", on by default): one full-frame pass at 1280 px costs
-    ~3x a 640 px pass. Players are big enough at 640 px; only the ball needs
-    detail. So while the ball is being followed, each frame runs players on the
-    whole frame at ``people_imgsz`` (640) plus a ``focus_size`` (640 px) window
-    of the full-resolution frame around where the ball is expected. When the
-    ball is lost for ``reacquire_after`` frames, it falls back to a full search
-    at ``imgsz`` (1280) until the ball is found again. Call ``hint_ball`` with
-    the confirmed ball position after each frame to steer the window.
+    Search modes (``search``):
+
+    * ``"window"`` (default): zoom on the ball. While the ball is being
+      followed, players *and* ball are detected only in a ``focus_size``
+      (640 px) window of the full-resolution frame centred on where the ball
+      is expected (last position + its motion). One small pass per frame, with
+      full detail on the ball and the players around it, which is all the
+      pass / dribble / interception rules need. A full-frame search at
+      ``imgsz`` runs when the ball is lost for ``reacquire_after`` frames and
+      every ``full_every`` frames, so the window cannot lock onto a false ball.
+    * ``"focus"``: players on the whole frame at ``people_imgsz`` (640) plus
+      the ball in the window. Shows every player, costs two passes.
+    * ``"full"``: whole frame at ``imgsz`` every frame (slowest).
+
+    Call ``hint_ball`` with the confirmed ball position after each frame to
+    steer the window; ``last_window`` is the region analysed in the last frame.
     """
 
     def __init__(
@@ -96,19 +104,22 @@ class UltralyticsDetector:
         imgsz: int = 1280,  # full search: the ball needs resolution, ~4 px at 640 is invisible
         device: str | None = None,  # None/"auto": CUDA, then Apple mps, then CPU
         warmup: bool = True,
-        ball_focus: bool = True,
+        search: str = "window",
         people_imgsz: int = 640,
         focus_size: int = 640,
         reacquire_after: int = 3,
+        full_every: int = 20,
     ) -> None:
         try:
             from ultralytics import YOLO
         except ImportError as e:  # pragma: no cover - optional dependency
             raise RuntimeError("Detector needs ultralytics: pip install 'videoanalyser[football]'") from e
+        if search not in ("window", "focus", "full"):
+            raise ValueError(f"unknown search mode {search!r}")
         self.model = YOLO(weights)
         self.player_conf, self.ball_conf, self.imgsz = player_conf, ball_conf, imgsz
-        self.ball_focus, self.people_imgsz, self.focus_size = ball_focus, people_imgsz, focus_size
-        self.reacquire_after = reacquire_after
+        self.search, self.people_imgsz, self.focus_size = search, people_imgsz, focus_size
+        self.reacquire_after, self.full_every = reacquire_after, full_every
         self.device = resolve_device(device)
         self.half = self.device not in ("cpu", "mps")  # FP16 on NVIDIA GPUs: ~2x faster
         names = self.model.names
@@ -120,9 +131,11 @@ class UltralyticsDetector:
         self._hint: tuple[float, float] | None = None
         self._vel = (0.0, 0.0)
         self._lost = reacquire_after  # start with a full search
-        self.stats = {"focus": 0, "full": 0}
-        log.info("detector %s on device %s (full search %d px, ball focus %s)", weights, self.device, imgsz,
-                 f"{people_imgsz}+{focus_size} px" if ball_focus else "off")
+        self._since_full = 0
+        self.last_window: tuple[int, int, int, int] | None = None  # region analysed in the last frame
+        self.stats = {"window": 0, "focus": 0, "full": 0}
+        log.info("detector %s on device %s, search=%s (window %d px, full search %d px)",
+                 weights, self.device, search, focus_size, imgsz)
         if warmup:  # surface setup problems now, not on every frame
             self.model.predict(np.zeros((64, 64, 3), np.uint8), imgsz=64, device=self.device, verbose=False)
 
@@ -153,6 +166,7 @@ class UltralyticsDetector:
                                   half=self.half, verbose=False)[0]
 
     def _focus_window(self, w: int, h: int) -> tuple[int, int, int, int]:
+        """Window centred where the ball should be next: last position plus its per-frame motion."""
         size = min(self.focus_size, w, h)
         cx = self._hint[0] + self._vel[0]
         cy = self._hint[1] + self._vel[1]
@@ -164,55 +178,68 @@ class UltralyticsDetector:
         bgr = np.ascontiguousarray(np.asarray(frame.image.convert("RGB"))[:, :, ::-1])
         h, w = bgr.shape[:2]
         low = min(self.ball_conf, 0.1)  # 0.1: ByteTrack's low-score association uses weak boxes too
-        focus = (self.ball_focus and self._hint is not None and self._lost < self.reacquire_after
-                 and max(w, h) > self.people_imgsz)
-        balls: list[Detection] = []
-        if focus:
-            self.stats["focus"] += 1
-            x0, y0, x1, y1 = self._focus_window(w, h)
-            window = np.ascontiguousarray(bgr[y0:y1, x0:x1])
-            if self.device != "cpu" and x1 - x0 == self.people_imgsz:
-                # GPU / Apple: one batched call for both images is cheaper than two calls.
-                res, crop = self.model.predict([bgr, window], conf=low, imgsz=self.people_imgsz,
-                                               classes=list(self.class_map), device=self.device,
-                                               half=self.half, verbose=False)
-            else:
-                res = self._predict(bgr, self.people_imgsz, low, list(self.class_map))
-                crop = self._predict(window, x1 - x0, self.ball_conf, self.ball_classes)
-            if crop.boxes is not None:
-                for (bx1, by1, bx2, by2), c, k in zip(crop.boxes.xyxy.tolist(), crop.boxes.conf.tolist(),
-                                                      crop.boxes.cls.int().tolist()):
-                    if self.class_map.get(k) == "ball" and c >= self.ball_conf:
-                        balls.append(Detection("ball", (bx1 + x0, by1 + y0, bx2 + x0, by2 + y0), float(c), None))
-        else:
-            self.stats["full"] += 1
-            res = self._predict(bgr, self.imgsz, low, list(self.class_map))
-        out = self._people(res, bgr)
-        boxes = res.boxes
-        if boxes is not None and len(boxes):
-            for xyxy, c, k in zip(boxes.xyxy.tolist(), boxes.conf.tolist(), boxes.cls.int().tolist()):
-                if self.class_map[k] == "ball" and c >= self.ball_conf:
-                    balls.append(Detection("ball", tuple(float(v) for v in xyxy), float(c), None))
-        return out + balls
+        following = (self.search != "full" and self._hint is not None and self._lost < self.reacquire_after
+                     and max(w, h) > self.focus_size)
+        if self.search == "window" and following and self._since_full < self.full_every:
+            return self._detect_window(bgr, w, h, low)
+        if self.search == "focus" and following:
+            return self._detect_focus(bgr, w, h, low)
+        self.stats["full"] += 1
+        self._since_full = 0
+        self.last_window = (0, 0, w, h)
+        res = self._predict(bgr, self.imgsz, low, list(self.class_map))
+        return self._split(res, bgr, (0, 0))
 
-    def _people(self, res, bgr: np.ndarray) -> list[Detection]:
-        boxes = res.boxes
-        if boxes is None or len(boxes) == 0:
-            self._tracker.update(_empty_boxes(res), bgr)
-            return []
-        kinds = [self.class_map[c] for c in boxes.cls.int().tolist()]
-        confs = boxes.conf.tolist()
-        idx = [i for i, k in enumerate(kinds) if k != "ball" and confs[i] >= 0.1]
-        det = res[idx].boxes.cpu().numpy() if idx else _empty_boxes(res)
+    def _detect_window(self, bgr, w, h, low) -> list[Detection]:
+        """Zoom: players and ball are both detected in a full-resolution window that follows the ball."""
+        self.stats["window"] += 1
+        self._since_full += 1
+        x0, y0, x1, y1 = self.last_window = self._focus_window(w, h)
+        res = self._predict(np.ascontiguousarray(bgr[y0:y1, x0:x1]), x1 - x0, low, list(self.class_map))
+        return self._split(res, bgr, (x0, y0))
+
+    def _detect_focus(self, bgr, w, h, low) -> list[Detection]:
+        """Players on the whole frame at people_imgsz + ball in a full-resolution window."""
+        self.stats["focus"] += 1
+        x0, y0, x1, y1 = self.last_window = self._focus_window(w, h)
+        window = np.ascontiguousarray(bgr[y0:y1, x0:x1])
+        if self.device != "cpu" and x1 - x0 == self.people_imgsz:
+            # GPU / Apple: one batched call for both images is cheaper than two calls.
+            res, crop = self.model.predict([bgr, window], conf=low, imgsz=self.people_imgsz,
+                                           classes=list(self.class_map), device=self.device,
+                                           half=self.half, verbose=False)
+        else:
+            res = self._predict(bgr, self.people_imgsz, low, list(self.class_map))
+            crop = self._predict(window, x1 - x0, self.ball_conf, self.ball_classes)
+        out = self._split(res, bgr, (0, 0))
+        return out + [d for d in self._split(crop, None, (x0, y0)) if d.cls == "ball"]
+
+    def _split(self, res, bgr: np.ndarray | None, offset: tuple[int, int]) -> list[Detection]:
+        """Boxes of one prediction shifted by ``offset`` into frame coordinates.
+
+        Balls are passed through. People go through ByteTrack when ``bgr`` (the
+        full frame) is given, so track IDs stay consistent while the window moves.
+        """
+        from ultralytics.engine.results import Boxes
+
+        ox, oy = offset
+        data = (res.boxes.data.cpu().numpy().astype(np.float32).copy()
+                if res.boxes is not None else np.zeros((0, 6), np.float32))
+        data[:, [0, 2]] += ox
+        data[:, [1, 3]] += oy
+        kinds = [self.class_map.get(int(c)) for c in data[:, 5]]
         out: list[Detection] = []
-        for row in self._tracker.update(det, bgr):  # x1, y1, x2, y2, track_id, score, cls, idx
+        for row, k in zip(data, kinds):
+            if k == "ball" and row[4] >= self.ball_conf:
+                out.append(Detection("ball", tuple(float(v) for v in row[:4]), float(row[4]), None))
+        if bgr is None:
+            return out
+        keep = [i for i, k in enumerate(kinds) if k not in (None, "ball") and data[i, 4] >= 0.1]
+        people = Boxes(data[keep] if keep else np.zeros((0, 6), np.float32), bgr.shape[:2])
+        for row in self._tracker.update(people, bgr):  # x1, y1, x2, y2, track_id, score, cls, idx
             x1, y1, x2, y2, tid, score, cls = row[:7]
             if score < self.player_conf * 0.5:
                 continue
             box = (float(x1), float(y1), float(x2), float(y2))  # plain floats: numpy types break JSON
             out.append(Detection(self.class_map[int(cls)], box, float(score), int(tid)))
         return out
-
-
-def _empty_boxes(res):
-    return res[[]].boxes.cpu().numpy()

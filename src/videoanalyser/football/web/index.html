@@ -49,6 +49,7 @@
   <label>Width <input id="width" type="number" min="320" max="1920" step="16" value="1280"></label>
   <label>JPEG <input id="quality" type="number" min="0.3" max="0.95" step="0.05" value="0.85"></label>
   <label title="Show the video this many seconds late, with labels in sync. 0 = live, labels may lag.">Delay s <input id="delay" type="number" min="0" max="30" step="1" value="6"></label>
+  <label title="Show the zoom window that follows the ball"><input id="zoom" type="checkbox" checked style="width:auto"> Zoom</label>
   <span id="status">Not sharing</span>
 </header>
 <main>
@@ -288,6 +289,23 @@ function drawResult(r, s) {
     ctx.lineWidth = 3;
     ctx.beginPath(); ctx.arc(r.ball[0] * s, r.ball[1] * s, 9 * s, 0, Math.PI * 2); ctx.stroke();
   }
+  drawZoom(r, s);
+}
+
+// The detector's zoom window: outline on the frame + an enlarged inset in the corner.
+function drawZoom(r, s) {
+  if (!r.window || !$("zoom").checked) return;
+  const [x0, y0, x1, y1] = r.window.map((v) => v * s);
+  const full = x1 - x0 >= view.width - 1 && y1 - y0 >= view.height - 1;
+  if (full) return;  // full-frame search this frame (ball lost / periodic check)
+  ctx.save();
+  ctx.setLineDash([10, 6]); ctx.strokeStyle = "rgba(255,255,255,.7)"; ctx.lineWidth = 2;
+  ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+  ctx.restore();
+  const iw = Math.round(view.width * 0.36), ih = Math.round(iw * (y1 - y0) / (x1 - x0));
+  const dx = view.width - iw - 12, dy = view.height - ih - 12;
+  ctx.drawImage(view, x0, y0, x1 - x0, y1 - y0, dx, dy, iw, ih);  // copies frame + boxes
+  ctx.strokeStyle = "#fff"; ctx.lineWidth = 3; ctx.strokeRect(dx, dy, iw, ih);
 }
 
 $("toggle").onclick = () => (stream ? stop() : start());
