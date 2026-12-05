@@ -117,7 +117,7 @@ class UltralyticsDetector:
         device: str | None = None,  # None/"auto": CUDA, then Apple mps, then CPU
         warmup: bool = True,
         search: str = "full",
-        half: bool | None = None,  # FP16; None = on for GPUs (CUDA and Apple mps), off on CPU
+        half: bool | None = None,  # FP16; None = on for CUDA, off on Apple mps and CPU
         people_imgsz: int = 640,
         focus_size: int = 640,
         reacquire_after: int = 3,
@@ -134,8 +134,9 @@ class UltralyticsDetector:
         self.search, self.people_imgsz, self.focus_size = search, people_imgsz, focus_size
         self.reacquire_after, self.full_every = reacquire_after, full_every
         self.device = resolve_device(device)
-        # FP16 halves the GPU work on NVIDIA and Apple GPUs; CPUs gain nothing.
-        self.half = (self.device != "cpu") if half is None else bool(half)
+        # FP16 by default only on NVIDIA. On Apple mps it is opt-in (--fp16): faster, but it changes
+        # the low-confidence ball detections the labels depend on.
+        self.half = (self.device not in ("cpu", "mps")) if half is None else bool(half)
         self._precision = _precision_kwargs(self.half)
         names = self.model.names
         self.class_map = {i: _NAME_MAP[n.lower()] for i, n in names.items() if n.lower() in _NAME_MAP}

@@ -54,13 +54,14 @@ def kmeans(x: np.ndarray, k: int = 2, iters: int = 50, seed: int = 0) -> tuple[n
 
 class TeamClassifier:
     def __init__(self, warmup: int = 60, outlier_factor: float = 3.0, team_names: tuple[str, str] = ("A", "B"),
-                 sure_votes: int = 3, sure_share: float = 0.75, refit_every: int = 200, recent: int = 600,
+                 sure_votes: int = 3, sure_share: float = 0.75, refit_every: int | None = None, recent: int = 600,
                  bad_share: float = 0.5):
         self.sure_votes, self.sure_share = sure_votes, sure_share
         # Kits are learned from the first frames, which can be a bad sample (a replay, a close-up,
         # the share starting on another scene). So colours keep being collected and the teams are
-        # refitted every ``refit_every`` frames, and at once when more than ``bad_share`` of the
-        # players stop matching either team.
+        # refitted when more than ``bad_share`` of the players stop matching either team. Teams that
+        # work are left alone: moving the colours shifts borderline players between teams, which
+        # splits their votes and delays the labels. ``refit_every`` (frames) adds periodic refits.
         self.refit_every, self.bad_share = refit_every, bad_share
         self._recent: deque = deque(maxlen=recent)
         self._unmatched: deque = deque(maxlen=30)  # per frame: share of players matching no team
@@ -150,7 +151,8 @@ class TeamClassifier:
         self._since_fit += 1
         bad = (len(self._unmatched) == self._unmatched.maxlen and self._since_fit >= 30
                and float(np.mean(self._unmatched)) > self.bad_share)
-        if (bad or self._since_fit >= self.refit_every) and len(self._recent) >= self.warmup:
+        periodic = self.refit_every is not None and self._since_fit >= self.refit_every
+        if (bad or periodic) and len(self._recent) >= self.warmup:
             self.fit(np.array(self._recent))
             self.refits += 1
             self._since_fit = 0

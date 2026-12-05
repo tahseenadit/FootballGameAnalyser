@@ -57,7 +57,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--imgsz", type=int, default=1280)
     p.add_argument("--image", help="a screenshot of your match (recommended); default: a drawn pitch")
     p.add_argument("--device", default="auto")
-    p.add_argument("--fp32", action="store_true", help="measure without FP16")
+    p.add_argument("--fp16", action="store_true", help="measure with FP16 on Apple mps too")
+    p.add_argument("--fp32", action="store_true", help="measure without FP16 on CUDA")
     p.add_argument("--target-fps", type=float, default=20.0, help="frame rate to keep (your current one)")
     p.add_argument("--seconds", type=float, default=4.0, help="measuring time per combination")
     a = p.parse_args(argv)
@@ -71,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
         det = None
         for b in a.batch:
             det = UltralyticsDetector(w, imgsz=a.imgsz, device=a.device, search="full",
-                                      half=False if a.fp32 else None, warmup=False)  # fresh tracker per run
+                                      half=True if a.fp16 else False if a.fp32 else None, warmup=False)  # fresh tracker per run
             ms = bench(det, img, b, a.seconds)
             fps = 1000 / ms
             wait = (b - 1) * 1000 / a.target_fps  # the first frame of a batch waits for the others
