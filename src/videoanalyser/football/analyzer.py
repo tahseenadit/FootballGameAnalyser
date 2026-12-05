@@ -60,20 +60,27 @@ class FootballAnalyzer:
         else:
             raise ValueError(f"unknown rules {self.cfg.rules!r}")
         self.camera = CameraMotion() if self.cfg.compensate_camera else None
+        self.timings: dict[str, float] = {}
+        self.ball_candidates = (0, 0)
 
     def process(self, frame: Frame, detections: list[Detection]) -> FrameResult:
+        clock = time.perf_counter
+        t0 = clock()
         if self.camera is not None:
             self.mapper.offset = self.camera.update(frame.image)
         self.mapper.update_scale(detections)
+        t1 = clock()
         players = [d for d in detections if d.is_player]
         team_by_idx = self.teams.assign(frame.image, players)
         labelled = [(d, team_by_idx.get(i)) for i, d in enumerate(players)]
+        t2 = clock()
         heights = [d.height for d in players]
         ph = statistics.median(heights) if heights else None
         candidates = [d for d in detections if d.cls == "ball"]
         pitch = pitch_mask(frame.image) if candidates else None
         balls = [d for d in candidates if plausible_ball(frame.image, d, ph, pitch=pitch)]
         ball = self.ball.update(frame.timestamp, balls, self.mapper)
+        t3 = clock()
         positions = [
             PlayerPos(d.track_id, team, self.mapper.to_ground(d.foot), self.teams.sure(d.track_id))
             for d, team in labelled
@@ -83,6 +90,11 @@ class FootballAnalyzer:
         if self.cfg.rules == "llm":
             events = []
         holder = self.possession.holder_id
+        t4 = clock()
+        # Milliseconds per stage of the last frame, for the performance panel.
+        self.timings = {"camera_ms": (t1 - t0) * 1e3, "teams_ms": (t2 - t1) * 1e3, "ball_ms": (t3 - t2) * 1e3,
+                        "events_ms": (t4 - t3) * 1e3}
+        self.ball_candidates = (len(candidates), len(balls))  # detector candidates, after the filters
         return FrameResult(frame, labelled, ball, events, holder, positions)
 
 

@@ -35,6 +35,7 @@ from ..frames import Frame
 from .analyzer import FootballAnalyzer, feed_back
 from .config import EventThresholds, FootballConfig
 from .detector import Detector
+from .metrics import PipelineStats, SystemMonitor
 
 log = logging.getLogger(__name__)
 
@@ -101,15 +102,53 @@ def result_message(analyzer: FootballAnalyzer, r, latency_ms: float, dropped: in
     }
 
 
+def strategy(detector, cfg: FootballConfig) -> dict:
+    """Plain-words summary of how players, ball and events are found (performance panel)."""
+    d = detector.describe() if hasattr(detector, "describe") else {"detector": type(detector).__name__}
+    rules = {
+        "nearest": "shortest player-to-ball line per frame: same player = dribble, same colour = pass, "
+                   "other colour = interception (new player held 2 frames, line <= 3 m, team sure)",
+        "quick": "owner within 2 m confirmed 2 frames; dribble = ball and owner move together; owner change = pass/interception",
+        "possession": "possession state machine (slower, stricter)",
+        "llm": "an LLM judges batches of positions",
+    }.get(cfg.rules, cfg.rules)
+    return {
+        **d,
+        "ball_filter": "on the pitch (largest grass area) + grass around it + size vs players; "
+                       f"jumps > 40 m/s rejected; held up to {cfg.ball_max_gap_s:g} s when unseen",
+        "teams": "jersey colour k-means (3 clusters: 2 teams + referees); a team counts after 3 agreeing votes",
+        "camera": "pan compensation (phase correlation)" if cfg.compensate_camera else "off",
+        "events": f"{cfg.rules}: {rules}",
+    }
+
+
 def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | None = None,
-               llm_factory: Callable[[], object] | None = None):
-    """``llm_factory`` (needed for rules="llm") returns an LLMEventDetector per viewer."""
+               llm_factory: Callable[[], object] | None = None, metrics_interval_s: float = 1.0):
+    """``llm_factory`` (needed for rules="llm") returns an LLMEventDetector per viewer.
+
+    Every ``metrics_interval_s`` the page also gets {"type": "metrics", ...}: CPU / memory / GPU
+    sampled on a background thread, pipeline timings, queue sizes, the detection strategy and
+    this machine's configuration (0 turns it off)."""
     from fastapi import FastAPI, WebSocket, WebSocketDisconnect
     from fastapi.responses import HTMLResponse
 
     cfg = cfg or FootballConfig()
     app = FastAPI(title="FootballGameAnalyser live")
     page = resources.files(__package__).joinpath("web/index.html").read_text()
+    monitor: list[SystemMonitor] = []  # one sampling thread per server, started with the first viewer
+
+    def get_monitor() -> SystemMonitor | None:
+        if not metrics_interval_s:
+            return None
+        if not monitor:
+            try:
+                m = SystemMonitor(metrics_interval_s)
+                m.start()
+                monitor.append(m)
+            except Exception as e:  # noqa: BLE001 - e.g. psutil missing: the panel just stays empty
+                log.warning("performance monitor unavailable: %r", e)
+                return None
+        return monitor[0]
 
     @app.get("/")
     async def index() -> HTMLResponse:
@@ -153,6 +192,27 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
         fps = _num(socket.query_params.get("fps"), 10.0)
         queue: DropOldestQueue[tuple[bytes, float]] = DropOldestQueue(max(1, int(delay * fps * 0.8)))
         received = 0
+        stats = PipelineStats()
+        busy = [0]  # frames being decoded / detected / analysed right now
+        mon = await asyncio.to_thread(get_monitor)
+        plan = strategy(detector, cfg)
+
+        async def report() -> None:
+            """Sends the performance numbers; reads snapshots only, never measures on the analysis path."""
+            while True:
+                await asyncio.sleep(metrics_interval_s)
+                if hasattr(detector, "describe"):
+                    plan.update(detector.describe())
+                await send(json.dumps({
+                    "type": "metrics",
+                    "system": mon.snapshot() if mon else {},
+                    "machine": mon.machine if mon else {},
+                    "pipeline": stats.to_dict(),
+                    "frames": {"waiting": len(queue), "queue_capacity": queue.maxsize, "in_process": busy[0],
+                               "received": received, "processed": stats.processed, "dropped": queue.dropped},
+                    "ball_candidates": {"detected": analyzer.ball_candidates[0], "kept": analyzer.ball_candidates[1]},
+                    "strategy": plan,
+                }, default=_to_builtin))
 
         async def worker() -> None:
             processed = 0
@@ -161,20 +221,31 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
                     data, arrived = await queue.get()
                 except QueueClosed:
                     return
+                busy[0] = 1
                 try:
+                    c0 = time.perf_counter()
                     frame = await asyncio.to_thread(decode_message, data, processed)
+                    c1 = time.perf_counter()
                     dets = await asyncio.to_thread(detector.detect, frame)
+                    c2 = time.perf_counter()
                     r = analyzer.process(frame, dets)
                     feed_back(detector, r)
                     processed += 1
+                    c3 = time.perf_counter()
                     msg = result_message(analyzer, r, (time.monotonic() - arrived) * 1000, queue.dropped, processed,
                                          getattr(detector, "last_window", None))
                     text = json.dumps(msg, default=_to_builtin)
+                    c4 = time.perf_counter()
+                    stats.frame_done({"decode_ms": (c1 - c0) * 1e3, "detect_ms": (c2 - c1) * 1e3,
+                                      **analyzer.timings, "serialize_ms": (c4 - c3) * 1e3,
+                                      "total_ms": (c4 - c0) * 1e3}, (time.monotonic() - arrived) * 1000)
                     batch = llm.add(frame.timestamp, r.positions, r.ball) if llm is not None and analyzer.mapper.ready else None
                 except Exception as e:  # a bad frame must not kill the session, and must be visible
                     log.exception("frame failed")
                     await send(json.dumps({"type": "error", "fatal": False, "message": f"{type(e).__name__}: {e}"}))
                     continue
+                finally:
+                    busy[0] = 0
                 for ev in r.events:
                     log.info("[%7.2fs] %s", ev.t, ev.text)
                 await send(text)
@@ -189,6 +260,7 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
 
         task = asyncio.create_task(worker())
         task.add_done_callback(on_worker_done)
+        reporter = asyncio.create_task(report()) if metrics_interval_s else None
         try:
             while True:
                 data = await socket.receive_bytes()
@@ -199,6 +271,8 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
         finally:
             await queue.close()
             task.cancel()
+            if reporter is not None:
+                reporter.cancel()
             for t in list(llm_tasks):
                 t.cancel()
             log.info("viewer left: %d frames received, %d dropped", received, queue.dropped)

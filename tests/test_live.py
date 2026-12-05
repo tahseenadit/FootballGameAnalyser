@@ -12,6 +12,14 @@ from videoanalyser.football.config import FootballConfig  # noqa: E402
 from videoanalyser.football.live import create_app, decode_message  # noqa: E402
 
 
+def recv(ws):
+    """Next message, skipping the once-a-second performance reports."""
+    while True:
+        r = ws.receive_json()
+        if r.get("type") != "metrics":
+            return r
+
+
 def message(t: float) -> bytes:
     buf = io.BytesIO()
     Image.fromarray(frame_at(t)[0]).save(buf, "JPEG", quality=90)
@@ -35,7 +43,7 @@ def test_websocket_streams_boxes_and_events():
     with TestClient(app).websocket_connect("/ws") as ws:
         for i in range(8 * FPS):
             ws.send_bytes(message(i / FPS))
-            r = ws.receive_json()  # lock-step: no frame is dropped
+            r = recv(ws)  # lock-step: no frame is dropped
             results.append(r)
             events += r["events"]
     assert [(e["kind"], e["from_id"], e["to_id"]) for e in events] == [
@@ -49,9 +57,9 @@ def test_websocket_streams_boxes_and_events():
 def test_bad_frame_reports_error_and_session_continues():
     with TestClient(create_app(SimDetector)).websocket_connect("/ws") as ws:
         ws.send_bytes(struct.pack("<d", 0.0) + b"not a jpeg")
-        assert ws.receive_json()["type"] == "error"
+        assert recv(ws)["type"] == "error"
         ws.send_bytes(message(0.1))
-        assert ws.receive_json()["type"] == "result"
+        assert recv(ws)["type"] == "result"
 
 
 def test_detector_start_failure_is_reported_to_the_page():
@@ -59,7 +67,7 @@ def test_detector_start_failure_is_reported_to_the_page():
         raise ValueError("Invalid CUDA 'device=0' requested")
 
     with TestClient(create_app(broken)).websocket_connect("/ws") as ws:
-        r = ws.receive_json()
+        r = recv(ws)
     assert r["type"] == "error" and r["fatal"] and "CUDA" in r["message"]
 
 
@@ -78,7 +86,7 @@ def test_numpy_typed_detections_are_sent():
     with TestClient(create_app(NumpyDetector, FootballConfig(team_warmup_samples=40))).websocket_connect("/ws") as ws:
         for i in range(10):
             ws.send_bytes(message(i / FPS))
-            r = ws.receive_json()
+            r = recv(ws)
             assert r["type"] == "result", r
     assert len(r["players"]) == 9 and r["ball"] is not None
 
@@ -89,8 +97,43 @@ def test_results_carry_shortest_line_and_box_label():
     with TestClient(create_app(SimDetector, FootballConfig(team_warmup_samples=40))).websocket_connect("/ws") as ws:
         for i in range(6 * FPS):
             ws.send_bytes(message(i / FPS))
-            r = ws.receive_json()
+            r = recv(ws)
             labels.append(r["label"])
     assert r["nearest"] is not None and len(r["nearest"]) == 2
     kinds = {lb[1] for lb in labels if lb}
     assert {"dribble", "pass"} <= kinds
+
+
+def test_performance_metrics_are_reported():
+    import time as _t
+
+    app = create_app(SimDetector, FootballConfig(team_warmup_samples=40), metrics_interval_s=0.2)
+    with TestClient(app).websocket_connect("/ws") as ws:
+        for i in range(10):
+            ws.send_bytes(message(i / FPS))
+            recv(ws)
+        _t.sleep(0.5)
+        ws.send_bytes(message(1.0))
+        m = None
+        for _ in range(10):
+            r = ws.receive_json()
+            if r["type"] == "metrics" and r["system"]:
+                m = r
+                break
+    assert m is not None
+    assert m["system"]["cpu_process"]["last"] is not None and m["system"]["mem_process_mb"]["max"] > 0
+    assert m["machine"]["cores"] and m["machine"]["ram_gb"] > 0
+    st = m["pipeline"]["stages"]
+    assert st["detect_ms"]["max"] is not None and st["total_ms"]["avg"] > 0 and st["ball_ms"]["last"] is not None
+    assert m["pipeline"]["latency_ms"]["max"] is not None and m["pipeline"]["throughput_fps"]["max"] > 0
+    assert m["frames"]["processed"] >= 10 and m["frames"]["queue_capacity"] >= 1
+    assert "events" in m["strategy"] and "ball_filter" in m["strategy"]
+
+
+def test_stat_tracks_last_avg_max():
+    from videoanalyser.football.metrics import Stat
+
+    s = Stat(smoothing=0.5)
+    for v in (10, 30, 20):
+        s.add(v)
+    assert s.to_dict() == {"last": 20, "avg": 20.0, "max": 30}

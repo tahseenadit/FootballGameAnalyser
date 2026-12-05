@@ -117,7 +117,7 @@ fastapi = pytest.importorskip("fastapi")
 def test_live_llm_mode_sends_llm_events():
     from fastapi.testclient import TestClient
     from football_sim import FPS, SimDetector
-    from test_live import message
+    from test_live import message, recv
 
     from videoanalyser.football.config import FootballConfig
     from videoanalyser.football.live import create_app
@@ -130,7 +130,7 @@ def test_live_llm_mode_sends_llm_events():
         for i in range(8 * FPS):
             ws.send_bytes(message(i / FPS))
             while True:
-                r = ws.receive_json()
+                r = recv(ws)
                 if r["type"] == "events":
                     events += r["events"]
                     assert r["llm_ms"] >= 0 and len(r["window"]) == 2
@@ -139,7 +139,7 @@ def test_live_llm_mode_sends_llm_events():
                 break
         ws.send_bytes(message(8.0))  # flush: the last LLM answer arrives before or after this result
         for _ in range(3):
-            r = ws.receive_json()
+            r = recv(ws)
             if r["type"] == "events":
                 events += r["events"]
             else:
