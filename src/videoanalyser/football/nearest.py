@@ -59,6 +59,11 @@ class NearestLineDetector:
             self._prev = self.nearest = self.frame_label = None
             self._cand = None
             return []
+        if not ball.observed:
+            # The ball was not seen this frame; the tracker only holds its last position. Players
+            # keep running, so lines to that stale spot would invent passes and interceptions:
+            # keep the last decision and label until the ball is seen again.
+            return []
         lines = sorted(((math.dist(p.ground, ball.ground), p) for p in teamed), key=lambda x: x[0])
         d, near = lines[0]
         self.nearest = (near.track_id, d)

@@ -67,3 +67,15 @@ def test_frame_labels_follow_the_shortest_line():
     assert seq[1] == (1, "dribble") and seq[3] is None  # ball in flight: nobody within 3 m
     assert seq[5] == (2, "pass") and seq[14] == (2, "pass") and seq[15] == (2, "dribble")  # held 1 s, then dribble
     assert seq[-2] == (5, "interception")
+
+
+def test_held_ball_position_does_not_create_events_or_change_the_label():
+    """When the ball is not seen, the tracker holds its last spot; a player running past it is not a receiver."""
+    det = NearestLineDetector()
+    out = []
+    for i in range(4):  # #1 on the ball
+        out += det.update(i / 10, [PlayerPos(1, "A", (0, 0)), PlayerPos(5, "B", (10, 0))], ball(0.4, 0))
+    held = BallState(t=0.0, pixel=(0, 0), ground=(0.4, 0), observed=False, speed_mps=0.0)
+    for i in range(4, 10):  # ball lost; #5 runs through the held spot while #1 moves away
+        out += det.update(i / 10, [PlayerPos(1, "A", (-5, 0)), PlayerPos(5, "B", (0.5, 0))], held)
+    assert out == [] and det.frame_label == (1, "dribble")
