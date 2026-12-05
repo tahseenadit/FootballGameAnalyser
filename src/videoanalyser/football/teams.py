@@ -53,7 +53,9 @@ def kmeans(x: np.ndarray, k: int = 2, iters: int = 50, seed: int = 0) -> tuple[n
 
 
 class TeamClassifier:
-    def __init__(self, warmup: int = 60, outlier_factor: float = 3.0, team_names: tuple[str, str] = ("A", "B")):
+    def __init__(self, warmup: int = 60, outlier_factor: float = 3.0, team_names: tuple[str, str] = ("A", "B"),
+                 sure_votes: int = 3, sure_share: float = 0.75):
+        self.sure_votes, self.sure_share = sure_votes, sure_share
         self.warmup = warmup
         self.outlier_factor = outlier_factor
         self.team_names = team_names
@@ -119,14 +121,38 @@ class TeamClassifier:
             team = self.predict_color(c) if c is not None else None
             if d.track_id is not None:
                 votes = self._votes[d.track_id]
-                votes[team] += 1
+                if not _overlapped(d, players):  # a crop that shows two players mixes two kits: no vote
+                    votes[team] += 1
                 # A known team beats "no team" votes from occluded or cut-off crops.
                 known = [(n, k) for k, n in votes.items() if k is not None]
                 team = max(known)[1] if known and max(known)[0] >= votes[None] * 0.25 else None
             out[i] = team
         return out
 
+    def sure(self, track_id: int | None) -> bool:
+        """True when this track has enough agreeing colour votes to trust its team."""
+        if track_id is None:
+            return False
+        known = [n for k, n in self._votes.get(track_id, {}).items() if k is not None]
+        return bool(known) and max(known) >= self.sure_votes and max(known) >= self.sure_share * sum(known)
+
     def team_color(self, team: str | None) -> tuple[int, int, int]:
         if team is None or self.centers is None:
             return (255, 255, 0)
         return tuple(int(v) for v in self.centers[self.team_names.index(team)])
+
+
+def _overlapped(d: Detection, players: list[Detection], limit: float = 0.25) -> bool:
+    """Another player's box covers more than ``limit`` of this player's torso area."""
+    x1, y1, x2, y2 = d.bbox
+    w = x2 - x1
+    tx1, ty1, tx2, ty2 = x1 + 0.2 * w, y1 + 0.15 * (y2 - y1), x2 - 0.2 * w, y1 + 0.5 * (y2 - y1)
+    area = max(1e-6, (tx2 - tx1) * (ty2 - ty1))
+    for o in players:
+        if o is d:
+            continue
+        ix = min(tx2, o.bbox[2]) - max(tx1, o.bbox[0])
+        iy = min(ty2, o.bbox[3]) - max(ty1, o.bbox[1])
+        if ix > 0 and iy > 0 and ix * iy > limit * area:
+            return True
+    return False
