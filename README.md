@@ -160,7 +160,7 @@ Stadiums are full of ball-like things: heads in the crowd, lights, logos on ad b
 
 - It is **on the pitch**. Each frame the biggest grass-green area, with players and lines filled in, is taken as the pitch. The crowd, the stands and the ad boards fall outside it, while a ball on the touchline still counts.
 - It has grass around it, and its size fits a ball next to the players.
-- **A new ball must be seen in 2 frames in a row**, at positions a ball could move between. A one-frame blip never becomes the ball. Once the ball is followed, a candidate that would need a jump faster than 40 m/s is ignored.
+- Once the ball is followed, a candidate that would need a jump faster than 40 m/s is ignored. (`BallTracker(confirm_frames=2)` can also require a new ball to be seen in 2 frames in a row; it is off by default because it delays labels.)
 
 ### Default rules: the shortest line to the ball (`--rules nearest`)
 

@@ -48,6 +48,10 @@ class NearestThresholds:
     same_player_dist_m: float = 1.0  # new ID this close to the old one = tracker re-numbered, not a pass
     max_gap_s: float = 3.0  # change of player later than this: no event
     label_hold_s: float = 1.0  # a PASS / INTERCEPTION box label stays this long, then DRIBBLE
+    # Judge lines also while the ball is unseen and only held at its last position (up to
+    # ball_max_gap_s). True gives instant labels (the receiver usually runs onto that spot);
+    # False freezes the label until the ball is seen again.
+    use_held_ball: bool = True
 
 
 @dataclass

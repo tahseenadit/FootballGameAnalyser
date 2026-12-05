@@ -289,10 +289,10 @@ def test_team_is_sure_only_after_agreeing_votes_and_overlapping_crops_do_not_vot
     assert _overlapped(a, [a, b, c]) and not _overlapped(c, [a, b, c])
 
 
-def test_new_ball_needs_two_consistent_frames():
+def test_new_ball_can_require_two_consistent_frames():
     m = GroundMapper()
     m.px_per_m = 50.0
-    bt = BallTracker()
+    bt = BallTracker(confirm_frames=2)
     b = lambda x: [Detection("ball", (x - 5, 0, x + 5, 10), 0.5)]
     assert bt.update(0.0, b(100), m) is None  # one-frame blip: not a ball yet
     assert bt.update(0.1, b(3000), m) is None  # somewhere else entirely: start over

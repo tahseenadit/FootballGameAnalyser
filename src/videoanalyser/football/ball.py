@@ -101,8 +101,11 @@ class BallState:
 
 class BallTracker:
     def __init__(self, max_gap_s: float = 1.0, max_speed_mps: float = 40.0, speed_smoothing: float = 0.5,
-                 confirm_frames: int = 2):
-        self.confirm_frames = confirm_frames  # a ball found from scratch must be seen this many frames in a row
+                 confirm_frames: int = 1):
+        # >1: a ball found from scratch must be seen this many frames in a row (fewer false balls,
+        # but labels start later after every loss). Default 1: the pitch mask already removes
+        # stadium objects, and instant labels matter more.
+        self.confirm_frames = confirm_frames
         self._pending: list[tuple[float, tuple[float, float]]] = []  # (t, ground) of an unconfirmed new ball
         self.max_gap_s = max_gap_s
         self.max_speed_mps = max_speed_mps  # faster jumps are treated as false detections
