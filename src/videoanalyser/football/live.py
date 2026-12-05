@@ -207,9 +207,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--imgsz", type=int, default=1280, help="detector input size; the ball needs >= 1280")
     p.add_argument("--rules", choices=["nearest", "quick", "possession", "llm"], default="nearest",
                    help="nearest: shortest player-to-ball line per frame (default); quick: owner + motion rules; llm: an LLM decides from batches of positions")
-    p.add_argument("--search", choices=["window", "focus", "full"], default=None,
-                   help="window: zoom on the ball (fastest, default); focus: whole frame at 640 + ball window; "
-                        "full: whole frame at --imgsz every frame (default with --rules llm)")
+    p.add_argument("--search", choices=["full", "window", "focus"], default="full",
+                   help="full: whole frame at --imgsz every frame (default); window: only a zoom window around the ball (faster); focus: whole frame at 640 + ball window")
     p.add_argument("--llm-base-url", default="http://localhost:8001/v1", help="OpenAI-compatible endpoint (vLLM, Ollama, OpenAI ...)")
     p.add_argument("--llm-model", default="Qwen/Qwen2.5-7B-Instruct", help="model name at that endpoint")
     p.add_argument("--llm-window", type=float, default=2.5, help="seconds of positions per LLM call")
@@ -229,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
     from .detector import UltralyticsDetector
 
     th = EventThresholds(**{f: getattr(a, f) for f in vars(EventThresholds())})
-    search = a.search or ("full" if a.rules == "llm" else "window")
+    search = a.search
     llm_factory = None
     if a.rules == "llm":
         from ..backends.openai_compat import OpenAICompatibleBackend

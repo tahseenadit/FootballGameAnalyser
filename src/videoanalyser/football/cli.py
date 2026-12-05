@@ -25,8 +25,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-frames", type=int, default=None)
     p.add_argument("--rules", choices=["nearest", "quick", "possession"], default="nearest",
                    help="nearest: shortest player-to-ball line per frame (default); quick: owner + motion rules")
-    p.add_argument("--search", choices=["window", "focus", "full"], default="window",
-                   help="window: zoom on the ball (fastest, default); focus: whole frame at 640 + ball window; full: whole frame at --imgsz")
+    p.add_argument("--search", choices=["full", "window", "focus"], default="full",
+                   help="full: whole frame at --imgsz every frame (default); window: only a zoom window around the ball (faster); focus: whole frame at 640 + ball window")
     p.add_argument("--ball-conf", type=float, default=0.05, help="min confidence for ball detections")
     p.add_argument("--device", default="auto", help="auto (default), cpu, mps (Apple Silicon) or a CUDA id like 0")
     p.add_argument("--out-video", help="write annotated video (mp4)")
