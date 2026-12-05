@@ -148,6 +148,18 @@ class UltralyticsDetector:
         cfg = IterableSimpleNamespace(**YAML.load(check_yaml(tracker)))
         return BYTETracker(args=cfg)
 
+    def describe(self) -> dict:
+        """How players and the ball are found right now (performance panel)."""
+        mode = {"full": f"whole frame at {self.imgsz} px every frame",
+                "window": f"{self.focus_size} px zoom window following the ball, full {self.imgsz} px search when lost",
+                "focus": f"whole frame at {self.people_imgsz} px + {self.focus_size} px ball window"}[self.search]
+        return {"detector": f"YOLO {getattr(self.model, 'ckpt_path', None) or ''}".strip(),
+                "device": self.device + (" (FP16)" if self.half else ""),
+                "search": mode,
+                "players": f"YOLO person boxes (conf >= {self.player_conf}) + ByteTrack ids",
+                "ball_detect": f"YOLO sports ball (conf >= {self.ball_conf}), not tracked by ByteTrack",
+                "last_pass": "full" if self.last_window and self.last_window[:2] == (0, 0) else "window"}
+
     def hint_ball(self, xy: tuple[float, float] | None) -> None:
         """Confirmed ball position (frame pixels) after the last frame, or None if not seen."""
         if xy is None:
@@ -318,6 +330,11 @@ class RFDETRDetector:
 
     def hint_ball(self, xy) -> None:  # the whole frame is searched every frame: nothing to steer
         pass
+
+    def describe(self) -> dict:
+        return {"detector": "RF-DETR", "device": self.device, "search": "whole frame every frame",
+                "players": f"RF-DETR person boxes (conf >= {self.player_conf}) + ByteTrack ids",
+                "ball_detect": f"RF-DETR sports ball (conf >= {self.ball_conf})", "last_pass": "full"}
 
     def detect(self, frame: Frame) -> list[Detection]:
         from ultralytics.engine.results import Boxes

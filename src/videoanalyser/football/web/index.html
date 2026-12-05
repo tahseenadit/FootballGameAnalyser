@@ -37,6 +37,13 @@
   #status.error { color:var(--interception); font-weight:600; }
   #error { display:none; background:#3a1d1d; border:1px solid var(--interception); color:#ffd7d7; border-radius:6px;
            padding:8px 10px; white-space:pre-wrap; font-size:12px; max-height:160px; overflow:auto; }
+  #perf summary { cursor:pointer; font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); }
+  #perfBody h3 { font-size:11px; color:var(--muted); margin:10px 0 4px; text-transform:uppercase; letter-spacing:.05em; }
+  #perfBody table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; font-size:12px; }
+  #perfBody td, #perfBody th { padding:2px 4px; text-align:right; white-space:nowrap; }
+  #perfBody th { color:var(--muted); font-weight:500; }
+  #perfBody td:first-child, #perfBody th:first-child { text-align:left; color:var(--muted); white-space:normal; }
+  #perfBody .kv td:last-child { text-align:left; white-space:normal; color:var(--fg, #e8e8e8); }
 </style>
 </head>
 <body>
@@ -74,6 +81,7 @@
       <span>LLM answer time</span><b id="sLlm">–</b>
     </div>
     <div id="error"></div>
+    <details id="perf" open><summary>Performance</summary><div id="perfBody">Starts when sharing starts.</div></details>
     <h2>Events</h2>
     <ul id="feed"></ul>
   </aside>
@@ -95,6 +103,14 @@ let stream = null, ws = null, timer = null, t0 = 0, inFlight = 0, sent = 0;
 const CAPTURE_FPS = 25, MAX_FPS = 25;
 let rate = 10, lastSentT = -1, rateTimer = null, procCountAtAdjust = 0;
 let maxInFlight = 2;
+// Performance numbers measured in the page (drawing, JPEG encoding): last, average, max.
+class Stat {
+  constructor() { this.last = null; this.avg = null; this.max = null; }
+  add(v) { this.last = v; this.avg = this.avg === null ? v : 0.1 * v + 0.9 * this.avg; this.max = this.max === null ? v : Math.max(this.max, v); }
+}
+let pageStats = {};
+const pstat = (k) => (pageStats[k] ??= new Stat());
+let lastMetrics = null;
 let boxLabels = new Map();  // track id -> {kind, until}: event label drawn above that player's box
 let last = null, banner = null, procTimes = [], ballHits = [], errorCount = 0;
 // Delayed view: captured frames (t, blob) and analysis results by frame time.
@@ -126,7 +142,7 @@ async function start() {
   stream.getVideoTracks()[0].addEventListener("ended", stop);
   $("hint").style.display = "none";
   $("toggle").textContent = "Stop"; $("toggle").classList.add("stop");
-  frames = []; results = []; pendingEvents = []; shownFrame = null; last = null; banner = null; boxLabels = new Map();
+  frames = []; results = []; pendingEvents = []; shownFrame = null; last = null; banner = null; boxLabels = new Map(); pageStats = {}; lastMetrics = null;
   // With a delay the server may build a backlog up to (most of) the delay.
   maxInFlight = S.delay > 0 ? Math.max(2, Math.round(S.delay * S.fps * 0.8)) : 2;
   rate = S.auto ? 10 : S.fps; lastSentT = -1;
@@ -184,7 +200,9 @@ function capture() {
   const t = tNow;
   const send = analyse;
   if (send) { inFlight++; lastSentT = t; }
+  const encStart = performance.now();
   grab.toBlob(async (blob) => {
+    pstat("encode").add(performance.now() - encStart);
     if (!blob) { if (send) inFlight--; return; }
     if (S.delay > 0) frames.push({ t, blob });
     if (!send) return;
@@ -197,6 +215,7 @@ function capture() {
 }
 
 function onResult(r) {
+  if (r.type === "metrics") { lastMetrics = r; renderPerf(); return; }
   if (r.type === "events") { onLlmEvents(r); return; }
   if (r.type === "error" && r.source === "llm") {  // detection keeps running; only events are missing
     $("error").style.display = "block";
@@ -301,9 +320,12 @@ function renderDelayed() {
 }
 
 function drawResult(r, s) {
+  const T0 = performance.now();
   ctx.lineWidth = Math.max(2, 2 * s);
   ctx.font = `${Math.round(12 * s)}px system-ui`;
   if (r.ball && $("lines").checked) drawLines(r, s);
+  const T1 = performance.now();
+  let labelMs = 0;
   for (const p of r.players) {
     const [x1, y1, x2, y2] = p.bbox.map((v) => v * s);
     ctx.strokeStyle = p.team ? p.color : "rgba(255,255,255,.8)";
@@ -311,19 +333,91 @@ function drawResult(r, s) {
     ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
     ctx.fillStyle = ctx.strokeStyle;
     ctx.fillText(`${p.team ?? "?"}${p.id !== null ? "#" + p.id : ""}`, x1, y1 - 4);
+    const L0 = performance.now();
     if (r.label !== undefined) {  // shortest-line rules: a label every frame for the player with the shortest line
       if (r.label && p.id === r.label[0]) drawBoxLabel(r.label[1], (x1 + x2) / 2, y1 - 16 * s, s);
     } else {
       const lab = p.id !== null && boxLabels.get(p.id);
       if (lab && performance.now() < lab.until) drawBoxLabel(lab.kind, (x1 + x2) / 2, y1 - 16 * s, s);
     }
+    labelMs += performance.now() - L0;
   }
+  const T2 = performance.now();
   if (r.ball) {
     ctx.strokeStyle = r.ball_seen ? "#ffffff" : "rgba(255,255,255,.4)";
     ctx.lineWidth = 3;
     ctx.beginPath(); ctx.arc(r.ball[0] * s, r.ball[1] * s, 9 * s, 0, Math.PI * 2); ctx.stroke();
   }
+  const T3 = performance.now();
   drawZoom(r, s);
+  pstat("lines").add(T1 - T0);
+  pstat("boxes").add(T2 - T1 - labelMs);
+  pstat("labels").add(labelMs);
+  pstat("circle").add(T3 - T2);
+  pstat("overlay").add(performance.now() - T0);
+}
+
+// ---- Performance panel -------------------------------------------------------------------
+const f1 = (v, unit = "") => (v === null || v === undefined ? "–" : `${(+v).toFixed(v < 10 ? 2 : 1)}${unit}`);
+const mb = (v) => (v === null || v === undefined ? "–" : v >= 1024 ? `${(v / 1024).toFixed(2)} GB` : `${v.toFixed(0)} MB`);
+const row3 = (name, st, fmt) => `<tr><td>${name}</td><td>${fmt(st?.last)}</td><td>${fmt(st?.avg)}</td><td>${fmt(st?.max)}</td></tr>`;
+const table3 = (rows) => `<table><tr><th></th><th>now</th><th>avg</th><th>max</th></tr>${rows.join("")}</table>`;
+const kv = (obj) => `<table class="kv">${Object.entries(obj).map(([k, v]) => `<tr><td>${k.replace(/_/g, " ")}</td><td>${v}</td></tr>`).join("")}</table>`;
+
+function renderPerf() {
+  if (!$("perf").open || !lastMetrics) return;
+  const m = lastMetrics, sys = m.system || {}, pl = m.pipeline || {}, st = pl.stages || {}, fr = m.frames || {};
+  const pct = (v) => f1(v, " %"), ms = (v) => f1(v, " ms");
+  const gpuNote = sys.gpu_kind === "mps" ? " (Apple: memory only, macOS gives no GPU load without sudo)"
+    : sys.gpu_kind === "none" ? " (no GPU in use)" : "";
+  const jsHeap = performance.memory ? mb(performance.memory.usedJSHeapSize / 1048576) : "n/a in this browser";
+  const ball = m.ball_candidates || {};
+  $("perfBody").innerHTML = `
+    <h3>System (sampled on a separate thread every second)</h3>
+    ${table3([
+      row3("CPU, this app (% of machine)", sys.cpu_process, pct),
+      row3("CPU, whole machine", sys.cpu_system, pct),
+      row3("Memory, this app", sys.mem_process_mb, mb),
+      row3("Memory, whole machine", sys.mem_system_pct, pct),
+      row3("GPU memory" + gpuNote, sys.gpu_mem_mb, mb),
+      row3("GPU cache (reserved by the driver)", sys.gpu_cache_mb, mb),
+      row3("GPU load", sys.gpu_util, pct),
+    ])}
+    <h3>Speed</h3>
+    ${table3([
+      row3("Throughput (frames/s)", pl.throughput_fps, (v) => f1(v)),
+      row3("Latency (frame in → result out)", pl.latency_ms, ms),
+    ])}
+    <h3>Time per frame, server</h3>
+    ${table3([
+      row3("Decode JPEG", st.decode_ms, ms), row3("Detect players + ball", st.detect_ms, ms),
+      row3("Camera pan", st.camera_ms, ms), row3("Teams (jersey colour)", st.teams_ms, ms),
+      row3("Ball (filters + tracker)", st.ball_ms, ms), row3("Events (rules)", st.events_ms, ms),
+      row3("Build message", st.serialize_ms, ms), row3("Total", st.total_ms, ms),
+    ])}
+    <h3>Time per frame, this page</h3>
+    ${table3([
+      row3("Capture → JPEG ready (encode + wait)", pageStats.encode, ms), row3("Lines to the ball", pageStats.lines, ms),
+      row3("Bounding boxes", pageStats.boxes, ms), row3("Box labels", pageStats.labels, ms),
+      row3("Ball circle", pageStats.circle, ms), row3("Whole overlay", pageStats.overlay, ms),
+    ])}
+    <h3>Where the frames are</h3>
+    ${kv({
+      "waiting in the server queue": `${fr.waiting ?? "–"} of ${fr.queue_capacity ?? "–"}`,
+      "being analysed by the server": fr.in_process ?? "–",
+      "sent, answer not back yet": inFlight,
+      "kept in browser memory (delayed view)": frames.length,
+      "results waiting for the delayed video": results.length,
+      "events waiting for the delayed video": pendingEvents.length,
+      "received / analysed / dropped by server": `${fr.received ?? "–"} / ${fr.processed ?? "–"} / ${fr.dropped ?? "–"}`,
+      "ball candidates last frame (found / kept)": `${ball.detected ?? "–"} / ${ball.kept ?? "–"}`,
+      "server threads": sys.threads ?? "–",
+      "page JavaScript heap": jsHeap,
+    })}
+    <h3>How things are found now</h3>
+    ${kv(m.strategy || {})}
+    <h3>This computer</h3>
+    ${kv(m.machine || {})}`;
 }
 
 // A line from every player's feet to the ball in their team's colour; the shortest is thick, with its length.

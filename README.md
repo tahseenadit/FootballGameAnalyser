@@ -141,6 +141,25 @@ To stay live, the page keeps at most 2 frames in flight and the server keeps onl
 
 Tips: share the *tab* (not the whole screen) so the capture is just the video; make the match video fill the tab; keep the analyser page visible in a second window. Team colours are learned over the first seconds ("Teams: learning…"). Screen capture needs `localhost` or HTTPS.
 
+### Performance panel
+
+The side panel's "Performance" section updates every second. Click its title to fold it away; while it is folded, the page doesn't redraw it.
+
+- **System**: CPU of this app and of the whole machine, the app's memory, the machine's memory, and the GPU's memory, cache and load. Each shows now, average and max. A separate thread samples these with `psutil` once a second, so measuring never runs in the analysis loop. On a Mac with Apple GPU (mps), macOS reports GPU memory but not GPU load, since load needs `sudo powermetrics`.
+- **Speed**: throughput in analysed frames per second, and latency from a frame arriving to its result being sent. Each shows now, average and max.
+- **Time per frame, server**: JPEG decode, detection, camera pan, teams, ball filters and tracker, event rules, and building the message.
+- **Time per frame, this page**: capture to JPEG ready, then drawing the lines, boxes, box labels, ball circle and the whole overlay.
+- **Where the frames are**:
+  - waiting in the server queue (and its capacity), and being analysed;
+  - sent with no answer back yet;
+  - kept in browser memory for the delayed view;
+  - results and events waiting for the delayed video;
+  - received, analysed and dropped counts;
+  - ball candidates found and kept;
+  - server threads and the page's JavaScript heap.
+- **How things are found now**: detector, device, search mode, ball filters, team method, camera compensation and event rules.
+- **This computer**: OS, CPU model, cores, RAM, GPU, and the Python, torch and ultralytics versions.
+
 ### More accurate detection: RF-DETR (`--detector rfdetr`)
 
 Because the page shows the video a few seconds late, the server has time for a slower but more accurate detector. [RF-DETR](https://github.com/roboflow/rf-detr) (Roboflow, Apache 2.0) is a detection transformer that does better than YOLO on small objects, like a distant ball:
