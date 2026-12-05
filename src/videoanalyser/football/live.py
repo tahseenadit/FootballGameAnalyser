@@ -47,6 +47,13 @@ def _to_builtin(o):
     raise TypeError(f"{type(o).__name__} is not JSON serializable")
 
 
+def _num(v, default: float) -> float:
+    try:
+        return max(0.0, float(v)) if v is not None else default
+    except ValueError:
+        return default
+
+
 def decode_message(data: bytes, index: int) -> Frame:
     if len(data) <= HEADER.size:
         raise ValueError("frame message too short")
@@ -106,7 +113,11 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
             await socket.close()
             return
         analyzer = FootballAnalyzer(cfg)
-        queue: DropOldestQueue[tuple[bytes, float]] = DropOldestQueue(1)
+        # Live (delay 0): keep only the newest frame. Delayed view: the page shows the video
+        # `delay` seconds late, so the server can work through a backlog of that length.
+        delay = _num(socket.query_params.get("delay"), 0.0)
+        fps = _num(socket.query_params.get("fps"), 10.0)
+        queue: DropOldestQueue[tuple[bytes, float]] = DropOldestQueue(max(1, int(delay * fps * 0.8)))
         received = 0
 
         async def worker() -> None:
@@ -157,6 +168,7 @@ def main(argv: list[str] | None = None) -> int:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--weights", default="yolo11n.pt", help="YOLO weights; use a GPU for bigger models")
     p.add_argument("--imgsz", type=int, default=1280, help="detector input size; the ball needs >= 1280")
+    p.add_argument("--rules", choices=["quick", "possession"], default="quick", help="quick: decide from a few frames (default)")
     p.add_argument("--ball-conf", type=float, default=0.05, help="min confidence for ball detections")
     p.add_argument("--device", default="auto", help="auto (default), cpu, mps (Apple Silicon) or a CUDA id like 0")
     p.add_argument("--host", default="127.0.0.1")
@@ -172,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
 
     th = EventThresholds(**{f: getattr(a, f) for f in vars(EventThresholds())})
     app = create_app(lambda: UltralyticsDetector(a.weights, imgsz=a.imgsz, ball_conf=a.ball_conf, device=a.device),
-                     FootballConfig(thresholds=th))
+                     FootballConfig(thresholds=th, rules=a.rules))
     print(f"\n  Open http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port} in Chrome or Edge\n")
     uvicorn.run(app, host=a.host, port=a.port, log_level="warning")
     return 0

@@ -74,3 +74,60 @@ class SimDetector:
 
     def detect(self, frame):
         return frame_at(frame.timestamp)[1]
+
+
+# ----------------------------------------------------------------- panning camera
+_WORLD = None
+
+
+def _world():
+    """Wide textured pitch (stripes + noise) so camera motion can be measured."""
+    global _WORLD
+    if _WORLD is None:
+        rng = np.random.default_rng(1)
+        ww = W + 1200
+        x = np.arange(ww)
+        stripe = ((x // 80) % 2)[None, :, None]
+        base = np.where(stripe, np.array([40, 140, 50]), np.array([34, 120, 44])).astype(np.int16)
+        img = np.broadcast_to(base, (H, ww, 3)).copy()
+        img += rng.integers(-12, 13, (H, ww, 1))
+        img[:60] = rng.integers(40, 220, (60, ww, 3))  # crowd / boards along the top
+        _WORLD = np.clip(img, 0, 255).astype(np.uint8)
+    return _WORLD
+
+
+def pan_at(t: float) -> float:
+    """Camera follows the ball: screen x = world x - pan, ball kept at screen centre."""
+    return positions(t)[1][0] - W / 2
+
+
+def frame_at_panning(t: float):
+    players, (bx, by) = positions(t)
+    pan = pan_at(t)
+    x0 = int(round(600 + pan))  # world image has 600 px margin on the left
+    img = Image.fromarray(_world()[:, x0 : x0 + W].copy())
+    d = ImageDraw.Draw(img)
+    dets = []
+    for tid, (team, fx, fy) in players.items():
+        sx = fx - (x0 - 600)
+        x1, y1, x2, y2 = sx - PW / 2, fy - PH, sx + PW / 2, fy
+        d.rectangle((x1, y1, x2, y1 + PH * 0.55), fill=SHIRTS[team])
+        d.rectangle((x1, y1 + PH * 0.55, x2, y2), fill=(240, 240, 240))
+        if x2 > 0 and x1 < W:  # a real detector only sees players on screen
+            dets.append(Detection("player", (max(x1, 0), y1, min(x2, W), y2), 0.9, tid))
+    sbx = bx - (x0 - 600)
+    d.ellipse((sbx - 6, by - 6, sbx + 6, by + 6), fill=(255, 255, 255))
+    dets.append(Detection("ball", (sbx - 6, by - 6, sbx + 6, by + 6), 0.6, None))
+    return np.asarray(img), dets
+
+
+class PanningSource(SimSource):
+    def __iter__(self):
+        for i in range(int(self.seconds * FPS)):
+            t = i / FPS
+            yield t, frame_at_panning(t)[0]
+
+
+class PanningDetector:
+    def detect(self, frame):
+        return frame_at_panning(frame.timestamp)[1]
