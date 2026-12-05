@@ -141,6 +141,24 @@ To stay live, the page keeps at most 2 frames in flight and the server keeps onl
 
 Tips: share the *tab* (not the whole screen) so the capture is just the video; make the match video fill the tab; keep the analyser page visible in a second window. Team colours are learned over the first seconds ("Teams: learning…"). Screen capture needs `localhost` or HTTPS.
 
+### A bigger model at the same speed
+
+A bigger YOLO model (`yolo11s`, `yolo11m`) finds the ball more reliably, but it costs more per frame. Three things win that time back:
+
+- **FP16 on the GPU** is on by default for CUDA and Apple mps. It halves the GPU's arithmetic; `--fp32` turns it off.
+- **`--batch N`** sends the frames that are already waiting to the GPU in one call, up to N of them. A GPU finishes 2 to 4 frames together faster than one by one. The cost is a little latency, at most (N−1) frame intervals, about 50 ms per extra frame at 20 fps, which the page's delay absorbs.
+- **`videoanalyser-bench`** measures it on your own computer, using the same whole-frame detection and tracking as the live server:
+
+```bash
+videoanalyser-bench --image my_match_screenshot.png --target-fps 20
+# model          batch  ms/frame     fps  batch wait  meets 20 fps
+# ...
+# Biggest model at >= 20 fps: yolo11s.pt with batch 2 (...)
+# Run: videoanalyser-live --weights yolo11s.pt --batch 2
+```
+
+The rules, the labels and everything else stay the same; only the detector changes. Check the Performance panel afterwards: throughput should stay at your target, and latency should stay well below the delay.
+
 ### Performance panel
 
 The side panel's "Performance" section updates every second. Click its title to fold it away; while it is folded, the page doesn't redraw it.
