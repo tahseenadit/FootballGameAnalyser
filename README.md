@@ -141,6 +141,19 @@ To stay live, the page keeps at most 2 frames in flight and the server keeps onl
 
 Tips: share the *tab* (not the whole screen) so the capture is just the video; make the match video fill the tab; keep the analyser page visible in a second window. Team colours are learned over the first seconds ("Teams: learning…"). Screen capture needs `localhost` or HTTPS.
 
+### More accurate detection: RF-DETR (`--detector rfdetr`)
+
+Because the page shows the video a few seconds late, the server has time for a slower but more accurate detector. [RF-DETR](https://github.com/roboflow/rf-detr) (Roboflow, Apache 2.0) is a detection transformer that does better than YOLO on small objects, like a distant ball:
+
+```bash
+pip install -e '.[live,rfdetr]'
+videoanalyser-live --detector rfdetr                       # RF-DETR Medium, COCO weights (person + sports ball)
+videoanalyser-live --detector rfdetr --rfdetr-size large   # more accurate, slower
+videoanalyser-live --detector rfdetr --weights football.pth  # a fine-tuned checkpoint (player/goalkeeper/referee/ball)
+```
+
+It searches the whole frame every frame. Players are tracked with the same ByteTrack as YOLO. Use a GPU: on a CPU it analyses only a few frames per second. If the "Analysis lag" stat goes above the delay, increase the delay or use a smaller size. The weights are downloaded from Roboflow the first time you use it.
+
 ### Finding the right ball
 
 Stadiums are full of ball-like things: heads in the crowd, lights, logos on ad boards. A ball candidate from the detector is only used when all of these hold:

@@ -243,3 +243,119 @@ class UltralyticsDetector:
             box = (float(x1), float(y1), float(x2), float(y2))  # plain floats: numpy types break JSON
             out.append(Detection(self.class_map[int(cls)], box, float(score), int(tid)))
         return out
+
+
+_RFDETR_SIZES = ("nano", "small", "medium", "base", "large")
+
+
+class RFDETRDetector:
+    """RF-DETR (Roboflow's real-time detection transformer) instead of YOLO.
+
+    More accurate than YOLO on small objects such as a distant ball, at more cost
+    per frame; the page's delayed view gives it that time. The whole frame is
+    analysed every frame (no zoom window). Players are tracked with the same
+    ByteTrack as the YOLO detector; balls bypass the tracker.
+
+    COCO-pretrained weights find "person" and "sports ball". Fine-tuned football
+    checkpoints (classes such as player, goalkeeper, referee, ball) also work:
+    pass ``weights``. ``pip install 'videoanalyser[rfdetr]'``; the weights are
+    downloaded from Roboflow on first use.
+    """
+
+    def __init__(
+        self,
+        size: str = "medium",
+        weights: str | None = None,
+        tracker: str = "bytetrack.yaml",
+        player_conf: float = 0.25,
+        ball_conf: float = 0.05,
+        resolution: int | None = None,  # model input size; None = the model's default
+        device: str | None = None,
+        model=None,  # an already built model (tests)
+    ) -> None:
+        if size not in _RFDETR_SIZES:
+            raise ValueError(f"unknown RF-DETR size {size!r}, use one of {_RFDETR_SIZES}")
+        self.device = resolve_device(device)
+        if model is None:
+            try:
+                import rfdetr
+            except ImportError as e:  # pragma: no cover - optional dependency
+                raise RuntimeError("RF-DETR needs: pip install 'videoanalyser[rfdetr]'") from e
+            kwargs = {"device": "cuda" if self.device.isdigit() else self.device}
+            if resolution:
+                kwargs["resolution"] = resolution
+            if weights:
+                kwargs["pretrain_weights"] = weights
+            model = getattr(rfdetr, f"RFDETR{size.capitalize()}")(**kwargs)
+            if self.device not in ("cpu", "mps"):
+                try:
+                    model.optimize_for_inference()  # ~2x faster on NVIDIA GPUs
+                except Exception as e:  # noqa: BLE001 - optional speed-up only
+                    log.info("RF-DETR optimize_for_inference skipped: %r", e)
+        self.model = model
+        self.player_conf, self.ball_conf = player_conf, ball_conf
+        self.class_map = self._class_map(model)
+        if "ball" not in self.class_map.values():
+            raise ValueError("RF-DETR model has no ball class")
+        self._tracker = UltralyticsDetector._make_tracker(tracker)
+        self.last_window: tuple[int, int, int, int] | None = None
+        log.info("detector RF-DETR %s on device %s (whole frame every frame)", weights or size, self.device)
+
+    @staticmethod
+    def _class_map(model) -> dict[int, str]:
+        """class id in predictions -> our class name."""
+        names = list(getattr(model, "class_names", None) or [])
+        try:
+            from rfdetr.assets.coco_classes import COCO_CLASSES
+        except ImportError:  # pragma: no cover
+            COCO_CLASSES = {}
+        coco = list(COCO_CLASSES.values())
+        if not names or names == coco:  # COCO-pretrained: predictions carry COCO category ids (person=1, ball=37)
+            table = COCO_CLASSES.items() if COCO_CLASSES else enumerate(names)
+        else:  # fine-tuned checkpoint: 0-indexed class names
+            table = enumerate(names)
+        return {int(i): _NAME_MAP[n.lower()] for i, n in table if n.lower() in _NAME_MAP}
+
+    def hint_ball(self, xy) -> None:  # the whole frame is searched every frame: nothing to steer
+        pass
+
+    def detect(self, frame: Frame) -> list[Detection]:
+        from ultralytics.engine.results import Boxes
+
+        rgb = frame.image.convert("RGB")
+        bgr = np.ascontiguousarray(np.asarray(rgb)[:, :, ::-1])
+        h, w = bgr.shape[:2]
+        self.last_window = (0, 0, w, h)
+        low = min(self.ball_conf, 0.1)
+        det = self.model.predict(rgb, threshold=low)
+        xyxy = np.asarray(det.xyxy, np.float32).reshape(-1, 4)
+        conf = np.asarray(det.confidence, np.float32).reshape(-1)
+        cls = np.asarray(det.class_id).reshape(-1)
+        out: list[Detection] = []
+        people = []
+        for box, c, k in zip(xyxy, conf, cls):
+            kind = self.class_map.get(int(k))
+            if kind == "ball" and c >= self.ball_conf:
+                out.append(Detection("ball", tuple(float(v) for v in box), float(c), None))
+            elif kind is not None and kind != "ball" and c >= 0.1:
+                people.append([*box, c, int(k)])
+        data = np.array(people, np.float32) if people else np.zeros((0, 6), np.float32)
+        for row in self._tracker.update(Boxes(data, (h, w)), bgr):  # x1, y1, x2, y2, track_id, score, cls, idx
+            x1, y1, x2, y2, tid, score, c = row[:7]
+            if score < self.player_conf * 0.5:
+                continue
+            out.append(Detection(self.class_map[int(c)], (float(x1), float(y1), float(x2), float(y2)),
+                                 float(score), int(tid)))
+        return out
+
+
+def make_detector(kind: str = "yolo", weights: str | None = None, *, imgsz: int = 1280, ball_conf: float = 0.05,
+                  device: str | None = None, search: str = "full", rfdetr_size: str = "medium",
+                  rfdetr_resolution: int | None = None, default_yolo: str = "yolo11n.pt"):
+    """``kind`` "yolo" (UltralyticsDetector) or "rfdetr" (RFDETRDetector)."""
+    if kind == "rfdetr":
+        return RFDETRDetector(rfdetr_size, weights, ball_conf=ball_conf, device=device, resolution=rfdetr_resolution)
+    if kind == "yolo":
+        return UltralyticsDetector(weights or default_yolo, imgsz=imgsz, ball_conf=ball_conf, device=device,
+                                   search=search)
+    raise ValueError(f"unknown detector {kind!r}")
