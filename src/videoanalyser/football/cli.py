@@ -23,7 +23,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--width", type=int, default=1280)
     p.add_argument("--realtime", action="store_true", help="live mode: drop stale frames to stay current")
     p.add_argument("--max-frames", type=int, default=None)
-    p.add_argument("--rules", choices=["quick", "possession"], default="quick", help="quick: decide from a few frames (default)")
+    p.add_argument("--rules", choices=["nearest", "quick", "possession"], default="nearest",
+                   help="nearest: shortest player-to-ball line per frame (default); quick: owner + motion rules")
     p.add_argument("--search", choices=["window", "focus", "full"], default="window",
                    help="window: zoom on the ball (fastest, default); focus: whole frame at 640 + ball window; full: whole frame at --imgsz")
     p.add_argument("--ball-conf", type=float, default=0.05, help="min confidence for ball detections")

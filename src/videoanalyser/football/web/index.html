@@ -50,6 +50,7 @@
   <label>JPEG <input id="quality" type="number" min="0.3" max="0.95" step="0.05" value="0.85"></label>
   <label title="Show the video this many seconds late, with labels in sync. 0 = live, labels may lag.">Delay s <input id="delay" type="number" min="0" max="30" step="1" value="6"></label>
   <label title="Show the zoom window that follows the ball"><input id="zoom" type="checkbox" checked style="width:auto"> Zoom</label>
+  <label title="Draw a line from every player to the ball; the shortest is thick"><input id="lines" type="checkbox" checked style="width:auto"> Lines</label>
   <span id="status">Not sharing</span>
 </header>
 <main>
@@ -94,6 +95,7 @@ let stream = null, ws = null, timer = null, t0 = 0, inFlight = 0, sent = 0;
 const CAPTURE_FPS = 25, MAX_FPS = 25;
 let rate = 10, lastSentT = -1, rateTimer = null, procCountAtAdjust = 0;
 let maxInFlight = 2;
+let boxLabels = new Map();  // track id -> {kind, until}: event label drawn above that player's box
 let last = null, banner = null, procTimes = [], ballHits = [], errorCount = 0;
 // Delayed view: captured frames (t, blob) and analysis results by frame time.
 let frames = [], results = [], pendingEvents = [], shownFrame = null, shownBitmap = null, decoding = false;
@@ -124,7 +126,7 @@ async function start() {
   stream.getVideoTracks()[0].addEventListener("ended", stop);
   $("hint").style.display = "none";
   $("toggle").textContent = "Stop"; $("toggle").classList.add("stop");
-  frames = []; results = []; pendingEvents = []; shownFrame = null; last = null; banner = null;
+  frames = []; results = []; pendingEvents = []; shownFrame = null; last = null; banner = null; boxLabels = new Map();
   // With a delay the server may build a backlog up to (most of) the delay.
   maxInFlight = S.delay > 0 ? Math.max(2, Math.round(S.delay * S.fps * 0.8)) : 2;
   rate = S.auto ? 10 : S.fps; lastSentT = -1;
@@ -240,6 +242,9 @@ function onLlmEvents(r) {
 
 function addEvent(e) {
   banner = { e, until: performance.now() + LABEL_MS };
+  // Label the player who made the play: the passer, the dribbler, the player who intercepted.
+  const actor = e.kind === "interception" ? e.to_id : e.from_id;
+  boxLabels.set(actor, { kind: e.kind, until: performance.now() + LABEL_MS });
   const li = document.createElement("li");
   li.className = e.kind;
   li.innerHTML = `<time>${e.t.toFixed(1)}s</time>`;
@@ -296,6 +301,7 @@ function renderDelayed() {
 function drawResult(r, s) {
   ctx.lineWidth = Math.max(2, 2 * s);
   ctx.font = `${Math.round(12 * s)}px system-ui`;
+  if (r.ball && $("lines").checked) drawLines(r, s);
   for (const p of r.players) {
     const [x1, y1, x2, y2] = p.bbox.map((v) => v * s);
     ctx.strokeStyle = p.team ? p.color : "rgba(255,255,255,.8)";
@@ -303,6 +309,8 @@ function drawResult(r, s) {
     ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
     ctx.fillStyle = ctx.strokeStyle;
     ctx.fillText(`${p.team ?? "?"}${p.id !== null ? "#" + p.id : ""}`, x1, y1 - 4);
+    const lab = p.id !== null && boxLabels.get(p.id);
+    if (lab && performance.now() < lab.until) drawBoxLabel(lab.kind, (x1 + x2) / 2, y1 - 16 * s, s);
   }
   if (r.ball) {
     ctx.strokeStyle = r.ball_seen ? "#ffffff" : "rgba(255,255,255,.4)";
@@ -310,6 +318,36 @@ function drawResult(r, s) {
     ctx.beginPath(); ctx.arc(r.ball[0] * s, r.ball[1] * s, 9 * s, 0, Math.PI * 2); ctx.stroke();
   }
   drawZoom(r, s);
+}
+
+// A line from every player's feet to the ball; the shortest one is drawn thick with its length.
+function drawLines(r, s) {
+  const [bx, by] = [r.ball[0] * s, r.ball[1] * s];
+  for (const p of r.players) {
+    if (!p.team) continue;
+    const fx = (p.bbox[0] + p.bbox[2]) / 2 * s, fy = p.bbox[3] * s;
+    const best = r.nearest && p.id === r.nearest[0];
+    ctx.strokeStyle = best ? p.color : "rgba(255,255,255,.35)";
+    ctx.lineWidth = best ? 3 * Math.max(1, s / 1.5) : 1;
+    ctx.beginPath(); ctx.moveTo(fx, fy); ctx.lineTo(bx, by); ctx.stroke();
+    if (best) {
+      ctx.fillStyle = "#fff";
+      ctx.fillText(`${r.nearest[1].toFixed(1)} m`, (fx + bx) / 2 + 4, (fy + by) / 2);
+    }
+  }
+}
+
+function drawBoxLabel(kind, cx, y, s) {
+  const text = kind.toUpperCase();
+  ctx.save();
+  ctx.font = `bold ${Math.round(14 * s)}px system-ui`;
+  const w = ctx.measureText(text).width + 10 * s, h = 20 * s;
+  ctx.fillStyle = COLORS[kind] || "#fff";
+  ctx.fillRect(cx - w / 2, y - h, w, h);
+  ctx.fillStyle = "#111";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(text, cx, y - h / 2);
+  ctx.restore();
 }
 
 // The detector's zoom window: outline on the frame + an enlarged inset in the corner.

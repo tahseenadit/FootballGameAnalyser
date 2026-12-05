@@ -1,0 +1,43 @@
+"""Shortest-line rules, on hand-made positions (metres)."""
+
+from videoanalyser.football.ball import BallState
+from videoanalyser.football.config import NearestThresholds
+from videoanalyser.football.events import EventKind, PlayerPos
+from videoanalyser.football.nearest import NearestLineDetector
+
+
+def ball(x, y):
+    return BallState(t=0.0, pixel=(0, 0), ground=(x, y), observed=True, speed_mps=0.0)
+
+
+def run(det, frames, fps=10):
+    out = []
+    for i, (b, players) in enumerate(frames):
+        ps = [PlayerPos(pid, team, xy) for pid, (team, xy) in players.items()]
+        out += det.update(i / fps, ps, ball(*b))
+    return [(e.kind, e.from_id, e.to_id) for e in out]
+
+
+def test_dribble_needs_the_ball_to_move_with_the_player():
+    still = [((0.3, 0), {1: ("A", (0, 0)), 9: ("B", (10, 0))})] * 20
+    assert run(NearestLineDetector(), still) == []
+    moving = [((0.3 + 0.2 * i, 0), {1: ("A", (0.2 * i, 0)), 9: ("B", (10, 0))}) for i in range(20)]
+    assert run(NearestLineDetector(), moving) == [(EventKind.DRIBBLE, 1, 1)]
+
+
+def test_pass_to_teammate_and_interception_by_opponent():
+    frames = []
+    frames += [((0.5, 0), {1: ("A", (0, 0)), 2: ("A", (10, 0)), 5: ("B", (20, 0))})] * 3
+    frames += [((x, 0), {1: ("A", (0, 0)), 2: ("A", (10, 0)), 5: ("B", (20, 0))}) for x in (3, 5, 7)]  # in flight
+    frames += [((9.5, 0), {1: ("A", (0, 0)), 2: ("A", (10, 0)), 5: ("B", (20, 0))})] * 3
+    frames += [((x, 0), {1: ("A", (0, 0)), 2: ("A", (10, 0)), 5: ("B", (20, 0))}) for x in (13, 15, 17)]
+    frames += [((19.5, 0), {1: ("A", (0, 0)), 2: ("A", (10, 0)), 5: ("B", (20, 0))})] * 3
+    assert run(NearestLineDetector(), frames) == [(EventKind.PASS, 1, 2), (EventKind.INTERCEPTION, 2, 5)]
+
+
+def test_one_frame_flicker_and_renumbered_player_are_not_events():
+    base = {1: ("A", (0, 0)), 2: ("A", (6, 0)), 5: ("B", (1.5, 1))}
+    frames = [((0.4, 0), base)] * 3 + [((1.2, 0.8), base)] + [((0.4, 0), base)] * 3  # opponent nearest for 1 frame
+    assert run(NearestLineDetector(), frames) == []
+    renum = [((0.4, 0), {1: ("A", (0, 0))})] * 3 + [((0.4, 0), {7: ("A", (0.2, 0))})] * 3
+    assert run(NearestLineDetector(NearestThresholds()), renum) == []
