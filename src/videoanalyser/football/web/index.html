@@ -70,6 +70,7 @@
       <span>Analysis FPS</span><b id="sFps">–</b>
       <span>Teams</span><b id="sTeams">learning…</b>
       <span>Ball found</span><b id="sBall">–</b>
+      <span>LLM answer time</span><b id="sLlm">–</b>
     </div>
     <div id="error"></div>
     <h2>Events</h2>
@@ -194,6 +195,12 @@ function capture() {
 }
 
 function onResult(r) {
+  if (r.type === "events") { onLlmEvents(r); return; }
+  if (r.type === "error" && r.source === "llm") {  // detection keeps running; only events are missing
+    $("error").style.display = "block";
+    $("error").textContent = "The LLM did not answer (no events until it does):\n" + r.message;
+    return;
+  }
   if (r.type === "error") { showError(r); inFlight = Math.max(0, inFlight - 1); return; }
   inFlight = Math.max(0, inFlight - 1);
   // Frames the server dropped never get a reply; resync when drops increase.
@@ -213,6 +220,19 @@ function onResult(r) {
   if (S.delay > 0) {
     results.push(r);
     pendingEvents.push(...r.events);  // shown when the delayed video reaches them
+  } else {
+    for (const e of r.events) addEvent(e);
+  }
+}
+
+// --rules llm: the LLM judges a batch of frames and its events arrive later, out of band.
+function onLlmEvents(r) {
+  if (!errorCount) $("error").style.display = "none";
+  $("sLlm").textContent = `${(r.llm_ms / 1000).toFixed(1)} s` +
+    (S.delay > 0 && nowS() - r.window[1] > S.delay ? " ⚠ add more delay" : "");
+  if (S.delay > 0) {
+    pendingEvents.push(...r.events);
+    pendingEvents.sort((a, b) => a.t - b.t);  // events the delayed video already passed show at once
   } else {
     for (const e of r.events) addEvent(e);
   }

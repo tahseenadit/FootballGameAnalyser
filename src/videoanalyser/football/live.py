@@ -9,6 +9,9 @@ timestamp in seconds since sharing started, then the JPEG bytes.
 Server -> browser (JSON): {"type": "result", "t", "w", "h", "players", "ball",
 "holder", "events", "latency_ms", "dropped", "processed"}.
 
+With ``--rules llm`` the server also sends {"type": "events", "events", "llm_ms",
+"window": [t0, t1]} whenever the LLM has judged a batch of frames.
+
 Real time: each connection has a drop-oldest queue of size 1, so if detection
 is slower than the frame rate the server always works on the newest frame.
 The page also caps frames in flight.
@@ -92,7 +95,9 @@ def result_message(analyzer: FootballAnalyzer, r, latency_ms: float, dropped: in
     }
 
 
-def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | None = None):
+def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | None = None,
+               llm_factory: Callable[[], object] | None = None):
+    """``llm_factory`` (needed for rules="llm") returns an LLMEventDetector per viewer."""
     from fastapi import FastAPI, WebSocket, WebSocketDisconnect
     from fastapi.responses import HTMLResponse
 
@@ -115,6 +120,27 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
             await socket.close()
             return
         analyzer = FootballAnalyzer(cfg)
+        llm = llm_factory() if cfg.rules == "llm" and llm_factory is not None else None
+        send_lock = asyncio.Lock()
+        llm_tasks: set[asyncio.Task] = set()
+
+        async def send(text: str) -> None:
+            async with send_lock:
+                await socket.send_text(text)
+
+        async def judge(batch) -> None:
+            start = time.monotonic()
+            try:
+                events = await llm.decide(batch)
+            except Exception as e:
+                log.warning("LLM call failed: %r", e)
+                await send(json.dumps({"type": "error", "fatal": False, "source": "llm", "message": f"LLM call failed: {type(e).__name__}: {e}"}))
+                return
+            ms = (time.monotonic() - start) * 1000
+            for ev in events:
+                log.info("[%7.2fs] %s (LLM %.0f ms)", ev.t, ev.text, ms)
+            await send(json.dumps({"type": "events", "events": [e.to_dict() for e in events], "llm_ms": round(ms),
+                                   "window": [batch[0].t, batch[-1].t]}, default=_to_builtin))
         # Live (delay 0): keep only the newest frame. Delayed view: the page shows the video
         # `delay` seconds late, so the server can work through a backlog of that length.
         delay = _num(socket.query_params.get("delay"), 0.0)
@@ -138,13 +164,18 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
                     msg = result_message(analyzer, r, (time.monotonic() - arrived) * 1000, queue.dropped, processed,
                                          getattr(detector, "last_window", None))
                     text = json.dumps(msg, default=_to_builtin)
+                    batch = llm.add(frame.timestamp, r.positions, r.ball) if llm is not None and analyzer.mapper.ready else None
                 except Exception as e:  # a bad frame must not kill the session, and must be visible
                     log.exception("frame failed")
-                    await socket.send_json({"type": "error", "fatal": False, "message": f"{type(e).__name__}: {e}"})
+                    await send(json.dumps({"type": "error", "fatal": False, "message": f"{type(e).__name__}: {e}"}))
                     continue
                 for ev in r.events:
                     log.info("[%7.2fs] %s", ev.t, ev.text)
-                await socket.send_text(text)
+                await send(text)
+                if batch:
+                    t = asyncio.create_task(judge(batch))
+                    llm_tasks.add(t)
+                    t.add_done_callback(llm_tasks.discard)
 
         def on_worker_done(t: asyncio.Task) -> None:
             if not t.cancelled() and t.exception() is not None:
@@ -162,6 +193,8 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
         finally:
             await queue.close()
             task.cancel()
+            for t in list(llm_tasks):
+                t.cancel()
             log.info("viewer left: %d frames received, %d dropped", received, queue.dropped)
 
     return app
@@ -172,9 +205,16 @@ def main(argv: list[str] | None = None) -> int:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--weights", default="yolo11n.pt", help="YOLO weights; use a GPU for bigger models")
     p.add_argument("--imgsz", type=int, default=1280, help="detector input size; the ball needs >= 1280")
-    p.add_argument("--rules", choices=["quick", "possession"], default="quick", help="quick: decide from a few frames (default)")
-    p.add_argument("--search", choices=["window", "focus", "full"], default="window",
-                   help="window: zoom on the ball (fastest, default); focus: whole frame at 640 + ball window; full: whole frame at --imgsz")
+    p.add_argument("--rules", choices=["quick", "possession", "llm"], default="quick",
+                   help="quick: decide from a few frames (default); llm: an LLM decides from batches of positions")
+    p.add_argument("--search", choices=["window", "focus", "full"], default=None,
+                   help="window: zoom on the ball (fastest, default); focus: whole frame at 640 + ball window; "
+                        "full: whole frame at --imgsz every frame (default with --rules llm)")
+    p.add_argument("--llm-base-url", default="http://localhost:8001/v1", help="OpenAI-compatible endpoint (vLLM, Ollama, OpenAI ...)")
+    p.add_argument("--llm-model", default="Qwen/Qwen2.5-7B-Instruct", help="model name at that endpoint")
+    p.add_argument("--llm-window", type=float, default=2.5, help="seconds of positions per LLM call")
+    p.add_argument("--llm-every", type=float, default=2.0, help="seconds between LLM calls")
+    p.add_argument("--llm-fps", type=float, default=5.0, help="frames per second sent to the LLM")
     p.add_argument("--ball-conf", type=float, default=0.05, help="min confidence for ball detections")
     p.add_argument("--device", default="auto", help="auto (default), cpu, mps (Apple Silicon) or a CUDA id like 0")
     p.add_argument("--host", default="127.0.0.1")
@@ -189,9 +229,19 @@ def main(argv: list[str] | None = None) -> int:
     from .detector import UltralyticsDetector
 
     th = EventThresholds(**{f: getattr(a, f) for f in vars(EventThresholds())})
+    search = a.search or ("full" if a.rules == "llm" else "window")
+    llm_factory = None
+    if a.rules == "llm":
+        from ..backends.openai_compat import OpenAICompatibleBackend
+        from .llm_events import LLMEventDetector
+
+        backend = OpenAICompatibleBackend(base_url=a.llm_base_url, model=a.llm_model)
+        llm_factory = lambda: LLMEventDetector(backend, window_s=a.llm_window, stride_s=a.llm_every,  # noqa: E731
+                                               llm_fps=a.llm_fps)
+        print(f"  LLM: {a.llm_model} at {a.llm_base_url}")
     app = create_app(lambda: UltralyticsDetector(a.weights, imgsz=a.imgsz, ball_conf=a.ball_conf, device=a.device,
-                                              search=a.search),
-                     FootballConfig(thresholds=th, rules=a.rules))
+                                              search=search),
+                     FootballConfig(thresholds=th, rules=a.rules), llm_factory)
     print(f"\n  Open http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port} in Chrome or Edge\n")
     uvicorn.run(app, host=a.host, port=a.port, log_level="warning")
     return 0
