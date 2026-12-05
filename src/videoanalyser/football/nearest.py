@@ -16,7 +16,11 @@ in metres on the pitch (camera pan removed). Comparing frames:
 To keep one-frame detection noise from creating events, a new player must
 have the shortest line for ``confirm_frames`` frames in a row, and that line
 must be at most ``receive_m`` long (while the ball is in flight, the nearest
-player is not receiving it). A new track ID right where the previous player
+player is not receiving it), and their team must be sure (several agreeing
+jersey-colour votes, see ``TeamClassifier.sure``): a player whose team is
+still a guess, e.g. a freshly re-numbered track or a crop mixing two kits,
+cannot turn a pass into an interception. The change is decided once the
+team is sure, a few frames later. A new track ID right where the previous player
 was counts as the same player, because trackers sometimes re-number players.
 """
 
@@ -77,7 +81,7 @@ class NearestLineDetector:
         c = self.carrier
         if c is not None and near.track_id == c.track_id:
             self.carrier, self._carrier_t, self._cand = near, t, None
-        elif d <= self.th.receive_m:
+        elif d <= self.th.receive_m and near.sure:  # a team guess from 1-2 crops can't make an event
             n = self._cand[1] + 1 if self._cand and self._cand[0].track_id == near.track_id else 1
             self._cand = (near, n)
             if n >= self.th.confirm_frames:

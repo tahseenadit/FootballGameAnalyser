@@ -269,3 +269,20 @@ def test_ball_focus_window_follows_hint_and_falls_back_when_lost():
     for _ in range(3):
         d.hint_ball(None)
     assert d._lost >= d.reacquire_after  # next detect() does a full-frame search
+
+
+def test_team_is_sure_only_after_agreeing_votes_and_overlapping_crops_do_not_vote():
+    from videoanalyser.football.teams import TeamClassifier, _overlapped
+    from videoanalyser.football.types import Detection
+
+    tc = TeamClassifier()
+    tc._votes[1].update({"A": 2})
+    assert not tc.sure(1)
+    tc._votes[1].update({"A": 1})
+    assert tc.sure(1)
+    tc._votes[1].update({"B": 2})
+    assert not tc.sure(1)  # 3 A vs 2 B: not clear enough
+    a = Detection("person", (100, 100, 140, 200), 0.9, 1)
+    b = Detection("person", (110, 110, 150, 210), 0.9, 2)
+    c = Detection("person", (400, 100, 440, 200), 0.9, 3)
+    assert _overlapped(a, [a, b, c]) and not _overlapped(c, [a, b, c])

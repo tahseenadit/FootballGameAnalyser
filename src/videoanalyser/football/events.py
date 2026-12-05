@@ -35,6 +35,7 @@ class PlayerPos:
     track_id: int
     team: str
     ground: tuple[float, float]
+    sure: bool = True  # team backed by enough agreeing jersey-colour votes
 
 
 @dataclass(frozen=True)

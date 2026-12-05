@@ -41,3 +41,15 @@ def test_one_frame_flicker_and_renumbered_player_are_not_events():
     assert run(NearestLineDetector(), frames) == []
     renum = [((0.4, 0), {1: ("A", (0, 0))})] * 3 + [((0.4, 0), {7: ("A", (0.2, 0))})] * 3
     assert run(NearestLineDetector(NearestThresholds()), renum) == []
+
+
+def test_player_with_an_unsure_team_cannot_cause_an_interception():
+    """A teammate whose jersey colour was misread for a moment (team not sure yet) must not create an interception."""
+    det = NearestLineDetector()
+    out = []
+    frames = [((0.4, 0), [PlayerPos(1, "A", (0, 0))])] * 3
+    frames += [((x, 0), [PlayerPos(1, "A", (0, 0)), PlayerPos(2, "B", (8, 0), sure=False)]) for x in (3, 5, 7.5, 7.6)]
+    frames += [((7.6, 0), [PlayerPos(1, "A", (0, 0)), PlayerPos(2, "A", (8, 0), sure=True)])] * 3
+    for i, (b, ps) in enumerate(frames):
+        out += det.update(i / 10, ps, ball(*b))
+    assert [(e.kind, e.from_id, e.to_id) for e in out] == [(EventKind.PASS, 1, 2)]

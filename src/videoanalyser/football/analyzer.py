@@ -73,7 +73,7 @@ class FootballAnalyzer:
         balls = [d for d in detections if d.cls == "ball" and plausible_ball(frame.image, d, ph)]
         ball = self.ball.update(frame.timestamp, balls, self.mapper)
         positions = [
-            PlayerPos(d.track_id, team, self.mapper.to_ground(d.foot))
+            PlayerPos(d.track_id, team, self.mapper.to_ground(d.foot), self.teams.sure(d.track_id))
             for d, team in labelled
             if team is not None and d.track_id is not None
         ]
