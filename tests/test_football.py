@@ -108,7 +108,7 @@ def test_ball_loose_too_long_breaks_the_chain():
 def test_ball_tracker_bridges_gap_and_rejects_teleport():
     m = GroundMapper()
     m.px_per_m = 50.0
-    bt = BallTracker(max_gap_s=0.5)
+    bt = BallTracker(max_gap_s=0.5, confirm_frames=1)
     b = lambda x: [Detection("ball", (x - 5, 0, x + 5, 10), 0.5)]
     assert bt.update(0.0, b(100), m).observed
     s = bt.update(0.1, b(150), m)
@@ -195,7 +195,8 @@ def test_analyzer_ignores_implausible_balls():
 
     from PIL import ImageDraw
     ImageDraw.Draw(img).rectangle((560, 0, 650, 40), fill=(230, 230, 230))
-    r = analyzer.process(Frame(0, 0.0, img), dets + [fake])
+    analyzer.process(Frame(0, 0.0, img), dets + [fake])
+    r = analyzer.process(Frame(1, 0.1, img), dets + [fake])  # a new ball needs 2 frames to be accepted
     assert r.ball is not None and r.ball.pixel != fake.center
 
 
@@ -286,3 +287,31 @@ def test_team_is_sure_only_after_agreeing_votes_and_overlapping_crops_do_not_vot
     b = Detection("person", (110, 110, 150, 210), 0.9, 2)
     c = Detection("person", (400, 100, 440, 200), 0.9, 3)
     assert _overlapped(a, [a, b, c]) and not _overlapped(c, [a, b, c])
+
+
+def test_new_ball_needs_two_consistent_frames():
+    m = GroundMapper()
+    m.px_per_m = 50.0
+    bt = BallTracker()
+    b = lambda x: [Detection("ball", (x - 5, 0, x + 5, 10), 0.5)]
+    assert bt.update(0.0, b(100), m) is None  # one-frame blip: not a ball yet
+    assert bt.update(0.1, b(3000), m) is None  # somewhere else entirely: start over
+    assert bt.update(0.2, b(3050), m).observed  # seen again close by: that's the ball
+
+
+def test_ball_shaped_things_off_the_pitch_are_rejected():
+    """A green banner in the stands passes the grass test, but it is not part of the pitch."""
+    from videoanalyser.football.ball import pitch_mask, plausible_ball
+
+    img = Image.new("RGB", (1280, 720), (60, 60, 70))  # stands
+    from PIL import ImageDraw
+
+    d = ImageDraw.Draw(img)
+    d.rectangle((0, 300, 1280, 720), fill=(40, 140, 50))  # pitch
+    d.rectangle((100, 60, 400, 160), fill=(40, 140, 50))  # green banner up in the crowd
+    pitch = pitch_mask(img)
+    in_crowd = Detection("ball", (240, 100, 252, 112), 0.9)
+    on_grass = Detection("ball", (640, 500, 652, 512), 0.9)
+    on_line = Detection("ball", (640, 301, 652, 313), 0.9)  # on the far touchline
+    assert not plausible_ball(img, in_crowd, 100, pitch=pitch)
+    assert plausible_ball(img, on_grass, 100, pitch=pitch) and plausible_ball(img, on_line, 100, pitch=pitch)

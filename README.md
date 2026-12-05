@@ -141,6 +141,14 @@ To stay live, the page keeps at most 2 frames in flight and the server keeps onl
 
 Tips: share the *tab* (not the whole screen) so the capture is just the video; make the match video fill the tab; keep the analyser page visible in a second window. Team colours are learned over the first seconds ("Teams: learning…"). Screen capture needs `localhost` or HTTPS.
 
+### Finding the right ball
+
+Stadiums are full of ball-like things: heads in the crowd, lights, logos on ad boards. A ball candidate from the detector is only used when all of these hold:
+
+- It is **on the pitch**. Each frame the biggest grass-green area, with players and lines filled in, is taken as the pitch. The crowd, the stands and the ad boards fall outside it, while a ball on the touchline still counts.
+- It has grass around it, and its size fits a ball next to the players.
+- **A new ball must be seen in 2 frames in a row**, at positions a ball could move between. A one-frame blip never becomes the ball. Once the ball is followed, a candidate that would need a jump faster than 40 m/s is ignored.
+
 ### Default rules: the shortest line to the ball (`--rules nearest`)
 
 In every frame a line goes from each player's feet to the ball, and its length is measured in metres on the pitch (camera pan removed). The page draws the lines in each player's team colour (the "Lines" checkbox); the shortest one is thick, with its length.

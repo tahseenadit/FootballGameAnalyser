@@ -19,7 +19,7 @@ import statistics
 from .camera import CameraMotion
 from .nearest import NearestLineDetector
 from .quick import QuickEventDetector
-from .ball import BallState, BallTracker, plausible_ball
+from .ball import BallState, BallTracker, pitch_mask, plausible_ball
 from .commentary import Commentator
 from .config import FootballConfig
 from .detector import Detector
@@ -70,7 +70,9 @@ class FootballAnalyzer:
         labelled = [(d, team_by_idx.get(i)) for i, d in enumerate(players)]
         heights = [d.height for d in players]
         ph = statistics.median(heights) if heights else None
-        balls = [d for d in detections if d.cls == "ball" and plausible_ball(frame.image, d, ph)]
+        candidates = [d for d in detections if d.cls == "ball"]
+        pitch = pitch_mask(frame.image) if candidates else None
+        balls = [d for d in candidates if plausible_ball(frame.image, d, ph, pitch=pitch)]
         ball = self.ball.update(frame.timestamp, balls, self.mapper)
         positions = [
             PlayerPos(d.track_id, team, self.mapper.to_ground(d.foot), self.teams.sure(d.track_id))
