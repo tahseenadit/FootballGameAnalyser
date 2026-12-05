@@ -104,7 +104,7 @@ class UltralyticsDetector:
         imgsz: int = 1280,  # full search: the ball needs resolution, ~4 px at 640 is invisible
         device: str | None = None,  # None/"auto": CUDA, then Apple mps, then CPU
         warmup: bool = True,
-        search: str = "window",
+        search: str = "full",
         people_imgsz: int = 640,
         focus_size: int = 640,
         reacquire_after: int = 3,
