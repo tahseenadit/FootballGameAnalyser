@@ -47,6 +47,7 @@ class NearestThresholds:
     dribble_cooldown_s: float = 1.5  # one dribble label per player per this many seconds
     same_player_dist_m: float = 1.0  # new ID this close to the old one = tracker re-numbered, not a pass
     max_gap_s: float = 3.0  # change of player later than this: no event
+    label_hold_s: float = 1.0  # a PASS / INTERCEPTION box label stays this long, then DRIBBLE
 
 
 @dataclass

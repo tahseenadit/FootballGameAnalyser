@@ -242,9 +242,11 @@ function onLlmEvents(r) {
 
 function addEvent(e) {
   banner = { e, until: performance.now() + LABEL_MS };
-  // Label the player who made the play: the passer, the dribbler, the player who intercepted.
-  const actor = e.kind === "interception" ? e.to_id : e.from_id;
-  boxLabels.set(actor, { kind: e.kind, until: performance.now() + LABEL_MS });
+  // Modes without per-frame labels (quick, possession, llm): label the player who made the play.
+  if (!last || last.label === undefined) {
+    const actor = e.kind === "interception" ? e.to_id : e.from_id;
+    boxLabels.set(actor, { kind: e.kind, until: performance.now() + LABEL_MS });
+  }
   const li = document.createElement("li");
   li.className = e.kind;
   li.innerHTML = `<time>${e.t.toFixed(1)}s</time>`;
@@ -309,8 +311,12 @@ function drawResult(r, s) {
     ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
     ctx.fillStyle = ctx.strokeStyle;
     ctx.fillText(`${p.team ?? "?"}${p.id !== null ? "#" + p.id : ""}`, x1, y1 - 4);
-    const lab = p.id !== null && boxLabels.get(p.id);
-    if (lab && performance.now() < lab.until) drawBoxLabel(lab.kind, (x1 + x2) / 2, y1 - 16 * s, s);
+    if (r.label !== undefined) {  // shortest-line rules: a label every frame for the player with the shortest line
+      if (r.label && p.id === r.label[0]) drawBoxLabel(r.label[1], (x1 + x2) / 2, y1 - 16 * s, s);
+    } else {
+      const lab = p.id !== null && boxLabels.get(p.id);
+      if (lab && performance.now() < lab.until) drawBoxLabel(lab.kind, (x1 + x2) / 2, y1 - 16 * s, s);
+    }
   }
   if (r.ball) {
     ctx.strokeStyle = r.ball_seen ? "#ffffff" : "rgba(255,255,255,.4)";
@@ -320,16 +326,18 @@ function drawResult(r, s) {
   drawZoom(r, s);
 }
 
-// A line from every player's feet to the ball; the shortest one is drawn thick with its length.
+// A line from every player's feet to the ball in their team's colour; the shortest is thick, with its length.
 function drawLines(r, s) {
   const [bx, by] = [r.ball[0] * s, r.ball[1] * s];
   for (const p of r.players) {
     if (!p.team) continue;
     const fx = (p.bbox[0] + p.bbox[2]) / 2 * s, fy = p.bbox[3] * s;
     const best = r.nearest && p.id === r.nearest[0];
-    ctx.strokeStyle = best ? p.color : "rgba(255,255,255,.35)";
-    ctx.lineWidth = best ? 3 * Math.max(1, s / 1.5) : 1;
+    ctx.strokeStyle = p.color;
+    ctx.globalAlpha = best ? 1 : 0.6;
+    ctx.lineWidth = (best ? 4 : 1.5) * Math.max(1, s / 1.5);
     ctx.beginPath(); ctx.moveTo(fx, fy); ctx.lineTo(bx, by); ctx.stroke();
+    ctx.globalAlpha = 1;
     if (best) {
       ctx.fillStyle = "#fff";
       ctx.fillText(`${r.nearest[1].toFixed(1)} m`, (fx + bx) / 2 + 4, (fy + by) / 2);

@@ -81,3 +81,16 @@ def test_numpy_typed_detections_are_sent():
             r = ws.receive_json()
             assert r["type"] == "result", r
     assert len(r["players"]) == 9 and r["ball"] is not None
+
+
+def test_results_carry_shortest_line_and_box_label():
+    """The page needs these to draw the thick shortest line and the per-frame box label (regression)."""
+    labels = []
+    with TestClient(create_app(SimDetector, FootballConfig(team_warmup_samples=40))).websocket_connect("/ws") as ws:
+        for i in range(6 * FPS):
+            ws.send_bytes(message(i / FPS))
+            r = ws.receive_json()
+            labels.append(r["label"])
+    assert r["nearest"] is not None and len(r["nearest"]) == 2
+    kinds = {lb[1] for lb in labels if lb}
+    assert {"dribble", "pass"} <= kinds

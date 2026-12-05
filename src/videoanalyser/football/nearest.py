@@ -44,6 +44,9 @@ class NearestLineDetector:
         self._cand: tuple[PlayerPos, int] | None = None
         self._last_dribble: dict[int, float] = {}
         self.nearest: tuple[int, float] | None = None  # this frame's (id, length), for drawing
+        # Per-frame label for the shortest-line player's box: (track id, "pass" | "interception" | "dribble")
+        self.frame_label: tuple[int, str] | None = None
+        self._change_label: tuple[int, str, float] | None = None  # (id, kind, t) of the last pass/interception
         self.events: list[Event] = []
 
     @property
@@ -53,7 +56,7 @@ class NearestLineDetector:
     def update(self, t: float, players: list[PlayerPos], ball: BallState | None) -> list[Event]:
         teamed = [p for p in players if p.team is not None]
         if ball is None or not teamed:
-            self._prev = self.nearest = None
+            self._prev = self.nearest = self.frame_label = None
             self._cand = None
             return []
         lines = sorted(((math.dist(p.ground, ball.ground), p) for p in teamed), key=lambda x: x[0])
@@ -89,8 +92,21 @@ class NearestLineDetector:
                 self._cand = None
         else:
             self._cand = None
+        self.frame_label = self._label(t, near, d)
         self.events += out
         return out
+
+    def _label(self, t: float, near: PlayerPos, d: float) -> tuple[int, str] | None:
+        """Shortest line moved to the same colour = pass, to the other colour = interception,
+        stayed with the same player = dribble. A pass/interception label stays ``label_hold_s``
+        so it can be seen, then the receiver's box shows dribble while they keep the ball."""
+        c = self.carrier
+        if c is None or near.track_id != c.track_id or d > self.th.receive_m:
+            return None  # ball in flight, or a new player not confirmed yet
+        cl = self._change_label
+        if cl is not None and cl[0] == near.track_id and t - cl[2] < self.th.label_hold_s:
+            return (near.track_id, cl[1])
+        return (near.track_id, EventKind.DRIBBLE.value)
 
     def _change(self, t: float, new: PlayerPos, ball: BallState) -> list[Event]:
         old, old_t = self.carrier, self._carrier_t
@@ -104,4 +120,5 @@ class NearestLineDetector:
             return []
         else:
             kind = EventKind.PASS
+        self._change_label = (new.track_id, kind.value, t)
         return [Event(kind, t, old_t, old.track_id, new.track_id, old.team, new.team, dist, ball.speed_mps)]
