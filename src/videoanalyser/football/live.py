@@ -205,8 +205,8 @@ def main(argv: list[str] | None = None) -> int:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--weights", default="yolo11n.pt", help="YOLO weights; use a GPU for bigger models")
     p.add_argument("--imgsz", type=int, default=1280, help="detector input size; the ball needs >= 1280")
-    p.add_argument("--rules", choices=["quick", "possession", "llm"], default="quick",
-                   help="quick: decide from a few frames (default); llm: an LLM decides from batches of positions")
+    p.add_argument("--rules", choices=["nearest", "quick", "possession", "llm"], default="nearest",
+                   help="nearest: shortest player-to-ball line per frame (default); quick: owner + motion rules; llm: an LLM decides from batches of positions")
     p.add_argument("--search", choices=["window", "focus", "full"], default=None,
                    help="window: zoom on the ball (fastest, default); focus: whole frame at 640 + ball window; "
                         "full: whole frame at --imgsz every frame (default with --rules llm)")

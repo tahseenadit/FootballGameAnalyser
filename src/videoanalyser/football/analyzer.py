@@ -17,6 +17,7 @@ from ..sampler import FrameSampler
 import statistics
 
 from .camera import CameraMotion
+from .nearest import NearestLineDetector
 from .quick import QuickEventDetector
 from .ball import BallState, BallTracker, plausible_ball
 from .commentary import Commentator
@@ -50,7 +51,9 @@ class FootballAnalyzer:
         self.mapper = mapper or GroundMapper(player_height_m=self.cfg.player_height_m)
         self.teams = teams or TeamClassifier(warmup=self.cfg.team_warmup_samples)
         self.ball = BallTracker(max_gap_s=self.cfg.ball_max_gap_s)
-        if self.cfg.rules in ("quick", "llm"):  # llm: events come from LLMEventDetector; quick shows the holder
+        if self.cfg.rules == "nearest":
+            self.possession = NearestLineDetector(self.cfg.nearest)
+        elif self.cfg.rules in ("quick", "llm"):  # llm: events come from LLMEventDetector; quick shows the holder
             self.possession = QuickEventDetector(self.cfg.quick)
         elif self.cfg.rules == "possession":
             self.possession = PossessionDetector(self.cfg.thresholds)

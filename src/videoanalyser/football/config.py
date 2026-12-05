@@ -37,14 +37,29 @@ class QuickThresholds:
 
 
 @dataclass
+class NearestThresholds:
+    """Shortest-line rules: a line from every player to the ball, every frame."""
+    touch_m: float = 1.0  # a line this short is "almost 0": the player is on the ball
+    receive_m: float = 3.0  # a new shortest line must be at most this long to count as having the ball
+    confirm_frames: int = 2  # a new shortest-line player must hold for this many frames (filters flicker)
+    dribble_window_s: float = 1.0  # dribble: on the ball this long ...
+    dribble_move_m: float = 1.0  # ... while the ball moved this far and the player half that
+    dribble_cooldown_s: float = 1.5  # one dribble label per player per this many seconds
+    same_player_dist_m: float = 1.0  # new ID this close to the old one = tracker re-numbered, not a pass
+    max_gap_s: float = 3.0  # change of player later than this: no event
+
+
+@dataclass
 class FootballConfig:
     # Ball needs a much higher sampling rate than scene description: a pass lasts ~0.5-2 s.
     sampler: SamplerConfig = field(default_factory=lambda: SamplerConfig(fps=10.0, width=1280))
     queue_size: int = 30
     thresholds: EventThresholds = field(default_factory=EventThresholds)
-    # "quick": decide from a few frames (default). "possession": the slower, stricter state machine.
-    rules: str = "quick"
+    # "nearest": shortest player-to-ball line per frame (default). "quick": owner + motion rules.
+    # "possession": the slower, stricter state machine. "llm": an LLM decides from batches of positions.
+    rules: str = "nearest"
     quick: QuickThresholds = field(default_factory=QuickThresholds)
+    nearest: NearestThresholds = field(default_factory=NearestThresholds)
     compensate_camera: bool = True
     player_height_m: float = 1.8
     team_warmup_samples: int = 60  # jersey colours collected before teams are fitted
