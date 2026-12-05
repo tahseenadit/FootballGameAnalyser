@@ -209,7 +209,13 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="videoanalyser-live", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--weights", default="yolo11n.pt", help="YOLO weights; use a GPU for bigger models")
+    p.add_argument("--detector", choices=["yolo", "rfdetr"], default="yolo",
+                   help="yolo (default, fastest) or rfdetr (RF-DETR: more accurate on small objects, slower; "
+                        "pip install 'videoanalyser[rfdetr]')")
+    p.add_argument("--weights", default=None, help="YOLO weights (default yolo11n.pt) or an RF-DETR checkpoint")
+    p.add_argument("--rfdetr-size", choices=["nano", "small", "medium", "base", "large"], default="medium",
+                   help="RF-DETR model size (with --detector rfdetr)")
+    p.add_argument("--rfdetr-resolution", type=int, default=None, help="RF-DETR input size (default: the model's)")
     p.add_argument("--imgsz", type=int, default=1280, help="detector input size; the ball needs >= 1280")
     p.add_argument("--rules", choices=["nearest", "quick", "possession", "llm"], default="nearest",
                    help="nearest: shortest player-to-ball line per frame (default); quick: owner + motion rules; llm: an LLM decides from batches of positions")
@@ -231,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
 
     import uvicorn
 
-    from .detector import UltralyticsDetector
+    from .detector import make_detector
 
     th = EventThresholds(**{f: getattr(a, f) for f in vars(EventThresholds())})
     search = a.search
@@ -244,8 +250,9 @@ def main(argv: list[str] | None = None) -> int:
         llm_factory = lambda: LLMEventDetector(backend, window_s=a.llm_window, stride_s=a.llm_every,  # noqa: E731
                                                llm_fps=a.llm_fps)
         print(f"  LLM: {a.llm_model} at {a.llm_base_url}")
-    app = create_app(lambda: UltralyticsDetector(a.weights, imgsz=a.imgsz, ball_conf=a.ball_conf, device=a.device,
-                                              search=search),
+    app = create_app(lambda: make_detector(a.detector, a.weights, imgsz=a.imgsz, ball_conf=a.ball_conf, device=a.device,
+                                           search=search, rfdetr_size=a.rfdetr_size,
+                                           rfdetr_resolution=a.rfdetr_resolution),
                      FootballConfig(thresholds=th, rules=a.rules), llm_factory)
     print(f"\n  Open http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port} in Chrome or Edge\n")
     uvicorn.run(app, host=a.host, port=a.port, log_level="warning")

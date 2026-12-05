@@ -18,7 +18,13 @@ from .overlay import VideoWriter, to_json, to_webvtt
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="videoanalyser-football", description=__doc__)
     p.add_argument("source", help="video file, camera index or stream URL")
-    p.add_argument("--weights", default="yolo11m.pt", help="YOLO weights (football-specific weights work best)")
+    p.add_argument("--detector", choices=["yolo", "rfdetr"], default="yolo",
+                   help="yolo (default, fastest) or rfdetr (RF-DETR: more accurate on small objects, slower; "
+                        "pip install 'videoanalyser[rfdetr]')")
+    p.add_argument("--weights", default=None, help="YOLO weights (default yolo11m.pt) or an RF-DETR checkpoint")
+    p.add_argument("--rfdetr-size", choices=["nano", "small", "medium", "base", "large"], default="medium",
+                   help="RF-DETR model size (with --detector rfdetr)")
+    p.add_argument("--rfdetr-resolution", type=int, default=None, help="RF-DETR input size (default: the model's)")
     p.add_argument("--fps", type=float, default=10.0)
     p.add_argument("--width", type=int, default=1280)
     p.add_argument("--realtime", action="store_true", help="live mode: drop stale frames to stay current")
@@ -40,12 +46,13 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-    from .detector import UltralyticsDetector
+    from .detector import make_detector
 
     th = EventThresholds(**{f: getattr(a, f) for f in vars(EventThresholds())})
     cfg = FootballConfig(sampler=SamplerConfig(a.fps, a.width, None, a.realtime, a.max_frames), thresholds=th, rules=a.rules)
-    detector = UltralyticsDetector(a.weights, ball_conf=a.ball_conf, device=a.device,
-                                              search=a.search)
+    detector = make_detector(a.detector, a.weights, ball_conf=a.ball_conf, device=a.device, search=a.search,
+                             rfdetr_size=a.rfdetr_size, rfdetr_resolution=a.rfdetr_resolution,
+                             default_yolo="yolo11m.pt")
     writer = VideoWriter(a.out_video, a.fps) if a.out_video else None
     source = VideoFileSource(int(a.source) if a.source.isdigit() else a.source)
 
