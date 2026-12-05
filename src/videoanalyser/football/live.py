@@ -63,7 +63,8 @@ def decode_message(data: bytes, index: int) -> Frame:
     return Frame(index=index, timestamp=float(t), image=img.convert("RGB"))
 
 
-def result_message(analyzer: FootballAnalyzer, r, latency_ms: float, dropped: int, processed: int) -> dict:
+def result_message(analyzer: FootballAnalyzer, r, latency_ms: float, dropped: int, processed: int,
+                   window=None) -> dict:
     teams = analyzer.teams
     return {
         "type": "result",
@@ -84,6 +85,7 @@ def result_message(analyzer: FootballAnalyzer, r, latency_ms: float, dropped: in
         "holder": r.holder_id,
         "teams_ready": teams.fitted,
         "events": [e.to_dict() for e in r.events],
+        "window": [int(v) for v in window] if window else None,  # zoom region the detector analysed
         "latency_ms": round(latency_ms, 1),
         "dropped": dropped,
         "processed": processed,
@@ -133,7 +135,8 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
                     r = analyzer.process(frame, dets)
                     feed_back(detector, r)
                     processed += 1
-                    msg = result_message(analyzer, r, (time.monotonic() - arrived) * 1000, queue.dropped, processed)
+                    msg = result_message(analyzer, r, (time.monotonic() - arrived) * 1000, queue.dropped, processed,
+                                         getattr(detector, "last_window", None))
                     text = json.dumps(msg, default=_to_builtin)
                 except Exception as e:  # a bad frame must not kill the session, and must be visible
                     log.exception("frame failed")
@@ -170,7 +173,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--weights", default="yolo11n.pt", help="YOLO weights; use a GPU for bigger models")
     p.add_argument("--imgsz", type=int, default=1280, help="detector input size; the ball needs >= 1280")
     p.add_argument("--rules", choices=["quick", "possession"], default="quick", help="quick: decide from a few frames (default)")
-    p.add_argument("--no-ball-focus", action="store_true", help="always search the whole frame at --imgsz (slower)")
+    p.add_argument("--search", choices=["window", "focus", "full"], default="window",
+                   help="window: zoom on the ball (fastest, default); focus: whole frame at 640 + ball window; full: whole frame at --imgsz")
     p.add_argument("--ball-conf", type=float, default=0.05, help="min confidence for ball detections")
     p.add_argument("--device", default="auto", help="auto (default), cpu, mps (Apple Silicon) or a CUDA id like 0")
     p.add_argument("--host", default="127.0.0.1")
@@ -186,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
 
     th = EventThresholds(**{f: getattr(a, f) for f in vars(EventThresholds())})
     app = create_app(lambda: UltralyticsDetector(a.weights, imgsz=a.imgsz, ball_conf=a.ball_conf, device=a.device,
-                                              ball_focus=not a.no_ball_focus),
+                                              search=a.search),
                      FootballConfig(thresholds=th, rules=a.rules))
     print(f"\n  Open http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port} in Chrome or Edge\n")
     uvicorn.run(app, host=a.host, port=a.port, log_level="warning")
