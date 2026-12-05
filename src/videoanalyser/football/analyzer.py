@@ -38,6 +38,7 @@ class FrameResult:
     ball: BallState | None
     events: list[Event]
     holder_id: int | None
+    positions: list[PlayerPos] = field(default_factory=list)  # teamed players, pitch metres
 
 
 class FootballAnalyzer:
@@ -49,7 +50,7 @@ class FootballAnalyzer:
         self.mapper = mapper or GroundMapper(player_height_m=self.cfg.player_height_m)
         self.teams = teams or TeamClassifier(warmup=self.cfg.team_warmup_samples)
         self.ball = BallTracker(max_gap_s=self.cfg.ball_max_gap_s)
-        if self.cfg.rules == "quick":
+        if self.cfg.rules in ("quick", "llm"):  # llm: events come from LLMEventDetector; quick shows the holder
             self.possession = QuickEventDetector(self.cfg.quick)
         elif self.cfg.rules == "possession":
             self.possession = PossessionDetector(self.cfg.thresholds)
@@ -74,8 +75,10 @@ class FootballAnalyzer:
             if team is not None and d.track_id is not None
         ]
         events = self.possession.update(frame.timestamp, positions, ball) if self.mapper.ready else []
+        if self.cfg.rules == "llm":
+            events = []
         holder = self.possession.holder_id
-        return FrameResult(frame, labelled, ball, events, holder)
+        return FrameResult(frame, labelled, ball, events, holder, positions)
 
 
 def feed_back(detector, r: FrameResult) -> None:

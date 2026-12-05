@@ -140,3 +140,24 @@ How it works: the page captures the shared tab with `getDisplayMedia`, downsizes
 To stay live, the page keeps at most 2 frames in flight and the server keeps only the newest frame (drop-oldest queue of size 1); the side panel shows sent / processed / dropped frames, end-to-end latency and analysis FPS. Measured in a headless Chrome on CPU with `yolo11n` at 640 px: ~9 analysed frames/s, ~120 ms latency.
 
 Tips: share the *tab* (not the whole screen) so the capture is just the video; make the match video fill the tab; keep the analyser page visible in a second window. Team colours are learned over the first seconds ("Teams: learning…"). Screen capture needs `localhost` or HTTPS.
+
+### Let an LLM decide the events (`--rules llm`)
+
+Instead of the built-in rules, an LLM can decide pass / dribble / interception from the numbers:
+
+```bash
+# any OpenAI-compatible server, e.g. vLLM on port 8001 (the page uses 8000):
+vllm serve Qwen/Qwen2.5-7B-Instruct --port 8001
+videoanalyser-live --rules llm --llm-base-url http://localhost:8001/v1 --llm-model Qwen/Qwen2.5-7B-Instruct
+# Ollama: --llm-base-url http://localhost:11434/v1 --llm-model qwen2.5:7b
+# OpenAI: OPENAI_API_KEY=... --llm-base-url https://api.openai.com/v1 --llm-model gpt-4o-mini
+```
+
+In this mode every frame is searched in full (`--search full`, whole frame at `--imgsz` 1280), so every player and the ball are found anywhere in the picture. For each analysed frame the server keeps one line of numbers: the time, the ball position, the player nearest the ball and that distance, then every player near the ball as `#id team (x, y)`. Positions are in metres on the pitch, with camera pan removed. Every 2 s (`--llm-every`) the last 2.5 s (`--llm-window`) of lines, at 5 per second (`--llm-fps`), go to the LLM together with who had the ball before. It answers with JSON events, for example:
+
+```
+t=4.40 ball=(14.2,9.0) near=#1 0.6m #1A(14.8,9.0) #2A(22.0,9.1) #5B(30.4,8.8) ...
+-> {"events": [{"kind": "pass", "t": 4.6, "from_id": 1, "to_id": 2}]}
+```
+
+The server checks the answer before showing it: player ids must exist in the data, and pass versus interception follows the teams in the data. An event repeated in overlapping windows is shown once. The LLM runs in the background, so its answer time (shown as "LLM answer time") only needs to fit in the page's delay. Keep the delay at least the window plus the answer time, for example 6 s for a 1-3 s answer. A prompt is about 1,500 tokens. Only numbers are sent to the LLM, never images.

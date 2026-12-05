@@ -72,5 +72,23 @@ class OpenAICompatibleBackend(VLMBackend):
             completion_tokens=usage.get("completion_tokens"),
         )
 
+    async def chat(self, messages: list[dict], max_tokens: int, json_mode: bool = False) -> VLMResult:
+        """Plain chat completion (text messages), optionally asking for a JSON object reply."""
+        body = {"model": self.model, "messages": messages, "max_tokens": max_tokens, "temperature": self.temperature}
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+        r = await self._client.post("/chat/completions", json=body)
+        if r.status_code == 400 and json_mode:  # some servers don't support response_format: retry without
+            body.pop("response_format")
+            r = await self._client.post("/chat/completions", json=body)
+        r.raise_for_status()
+        data = r.json()
+        usage = data.get("usage") or {}
+        return VLMResult(
+            text=(data["choices"][0]["message"].get("content") or "").strip(),
+            prompt_tokens=usage.get("prompt_tokens"),
+            completion_tokens=usage.get("completion_tokens"),
+        )
+
     async def aclose(self) -> None:
         await self._client.aclose()
