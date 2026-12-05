@@ -53,3 +53,17 @@ def test_player_with_an_unsure_team_cannot_cause_an_interception():
     for i, (b, ps) in enumerate(frames):
         out += det.update(i / 10, ps, ball(*b))
     assert [(e.kind, e.from_id, e.to_id) for e in out] == [(EventKind.PASS, 1, 2)]
+
+
+def test_frame_labels_follow_the_shortest_line():
+    """Each frame the shortest-line player's box gets: dribble (same player), pass (same colour), interception."""
+    det = NearestLineDetector()
+    seq = []
+    P = {1: ("A", (0, 0)), 2: ("A", (10, 0)), 5: ("B", (20, 0))}
+    frames = [(0.5, 0)] * 3 + [(5, 0)] + [(9.5, 0)] * 15 + [(15, 0)] + [(19.5, 0)] * 3
+    for i, b in enumerate(frames):
+        det.update(i / 10, [PlayerPos(k, team, xy) for k, (team, xy) in P.items()], ball(*b))
+        seq.append(det.frame_label)
+    assert seq[1] == (1, "dribble") and seq[3] is None  # ball in flight: nobody within 3 m
+    assert seq[5] == (2, "pass") and seq[14] == (2, "pass") and seq[15] == (2, "dribble")  # held 1 s, then dribble
+    assert seq[-2] == (5, "interception")

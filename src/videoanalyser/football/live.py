@@ -86,6 +86,12 @@ def result_message(analyzer: FootballAnalyzer, r, latency_ms: float, dropped: in
         "ball": [round(v, 1) for v in r.ball.pixel] if r.ball else None,
         "ball_seen": bool(r.ball and r.ball.observed),
         "holder": r.holder_id,
+        # shortest player-to-ball line this frame (rules "nearest"): [track id, metres]
+        "nearest": [n[0], round(float(n[1]), 2)] if (n := getattr(analyzer.possession, "nearest", None)) else None,
+        # label for that player's box this frame: [track id, "pass" | "interception" | "dribble"].
+        # Only sent by rules with per-frame labels; others label boxes from events.
+        **({"label": list(lb) if (lb := analyzer.possession.frame_label) else None}
+           if hasattr(analyzer.possession, "frame_label") else {}),
         "teams_ready": teams.fitted,
         "events": [e.to_dict() for e in r.events],
         "window": [int(v) for v in window] if window else None,  # zoom region the detector analysed

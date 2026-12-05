@@ -143,13 +143,13 @@ Tips: share the *tab* (not the whole screen) so the capture is just the video; m
 
 ### Default rules: the shortest line to the ball (`--rules nearest`)
 
-In every frame a line goes from each player's feet to the ball, and its length is measured in metres on the pitch (camera pan removed). The page draws the lines (the "Lines" checkbox); the shortest one is thick, with its length.
+In every frame a line goes from each player's feet to the ball, and its length is measured in metres on the pitch (camera pan removed). The page draws the lines in each player's team colour (the "Lines" checkbox); the shortest one is thick, with its length.
 
 - **Interception**: the shortest line now belongs to a player of the other team than the player who had it over the previous frames.
 - **Dribble**: the shortest line belongs to the same player as in the previous frame and is almost 0 (at most 1 m), and the ball moves with them (over the last second the ball moved at least 1 m and the player at least 0.5 m). Standing on the ball, or a ball rolling into a still player's feet, is not a dribble.
 - **Pass**: otherwise, when the shortest line moves to another player of the same team.
 
-A new player must have the shortest line for 2 frames in a row, and that line must be at most 3 m (while the ball is in the air, the nearest player is not receiving it). This keeps one-frame detection noise from creating events. A new track ID right where the previous player was counts as the same player. The label (PASS, DRIBBLE, INTERCEPTION) is drawn above the box of the player who made the play: the passer, the dribbler, or the player who won the ball. The thresholds are in `NearestThresholds` in `football/config.py`. `--rules quick` brings back the previous rules.
+A new player must have the shortest line for 2 frames in a row, and that line must be at most 3 m (while the ball is in the air, the nearest player is not receiving it). This keeps one-frame detection noise from creating events. A new track ID right where the previous player was counts as the same player. Every frame, the box of the player with the shortest line gets a label: DRIBBLE while the shortest line stays with the same player, PASS when it just moved to a line of the same colour, INTERCEPTION when it just moved to a line of the other colour. PASS and INTERCEPTION stay for 1 s (`label_hold_s`) so they can be seen, then the box shows DRIBBLE while that player keeps the ball. No label while the ball is in the air (no line within 3 m). The event list on the side still logs dribbles only when the ball moves with the player. The thresholds are in `NearestThresholds` in `football/config.py`. `--rules quick` brings back the previous rules.
 
 ### Let an LLM decide the events (`--rules llm`)
 
