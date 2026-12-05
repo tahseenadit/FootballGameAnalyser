@@ -145,12 +145,12 @@ Tips: share the *tab* (not the whole screen) so the capture is just the video; m
 
 A bigger YOLO model (`yolo11s`, `yolo11m`) finds the ball more reliably, but it costs more per frame. Three things win that time back:
 
-- **FP16 on the GPU** is on by default for CUDA and Apple mps. It halves the GPU's arithmetic; `--fp32` turns it off.
+- **FP16 on the GPU** halves the GPU's arithmetic. It is on by default for NVIDIA (`--fp32` turns it off). On Apple mps it is opt-in with `--fp16`, because it changes the faint ball detections the labels depend on; check the labels if you use it.
 - **`--batch N`** sends the frames that are already waiting to the GPU in one call, up to N of them. A GPU finishes 2 to 4 frames together faster than one by one. The cost is a little latency, at most (N−1) frame intervals, about 50 ms per extra frame at 20 fps, which the page's delay absorbs.
 - **`videoanalyser-bench`** measures it on your own computer, using the same whole-frame detection and tracking as the live server:
 
 ```bash
-videoanalyser-bench --image my_match_screenshot.png --target-fps 20
+videoanalyser-bench --image my_match_screenshot.png --target-fps 20   # add --fp16 to try FP16 on a Mac
 # model          batch  ms/frame     fps  batch wait  meets 20 fps
 # ...
 # Biggest model at >= 20 fps: yolo11s.pt with batch 2 (...)

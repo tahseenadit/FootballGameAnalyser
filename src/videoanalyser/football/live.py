@@ -329,7 +329,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--batch", type=int, default=1,
                    help="detect up to this many waiting frames in one GPU call (2-4 lets a bigger model keep the "
                         "frame rate; see videoanalyser-bench)")
-    p.add_argument("--fp32", action="store_true", help="turn off FP16 on the GPU (on by default for CUDA and mps)")
+    p.add_argument("--fp16", action="store_true", help="FP16 on Apple mps too (faster; on by default for CUDA)")
+    p.add_argument("--fp32", action="store_true", help="turn off FP16 on CUDA")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     for f, v in vars(EventThresholds()).items():
@@ -354,7 +355,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  LLM: {a.llm_model} at {a.llm_base_url}")
     app = create_app(lambda: make_detector(a.detector, a.weights, imgsz=a.imgsz, ball_conf=a.ball_conf, device=a.device,
                                            search=search, rfdetr_size=a.rfdetr_size,
-                                           rfdetr_resolution=a.rfdetr_resolution, half=False if a.fp32 else None),
+                                           rfdetr_resolution=a.rfdetr_resolution, half=True if a.fp16 else False if a.fp32 else None),
                      FootballConfig(thresholds=th, rules=a.rules), llm_factory, batch_size=a.batch)
     print(f"\n  Open http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port} in Chrome or Edge\n")
     uvicorn.run(app, host=a.host, port=a.port, log_level="warning")

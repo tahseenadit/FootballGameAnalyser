@@ -343,5 +343,9 @@ def test_teams_recover_when_first_frames_were_a_bad_sample():
     for f in range(60):
         out = tc.assign(*frame_with(match))
     assert tc.refits >= 1
+    refits = tc.refits
+    for f in range(300):  # teams that work are left alone (refits move borderline players and delay labels)
+        out = tc.assign(*frame_with(match))
+    assert tc.refits == refits
     teams = [out[i] for i in range(8)]
     assert None not in teams and len(set(teams[:4])) == 1 and len(set(teams[4:])) == 1 and teams[0] != teams[4]
