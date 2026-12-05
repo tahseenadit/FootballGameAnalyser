@@ -29,7 +29,7 @@ from PIL import Image
 
 from ..frame_queue import DropOldestQueue, QueueClosed
 from ..frames import Frame
-from .analyzer import FootballAnalyzer
+from .analyzer import FootballAnalyzer, feed_back
 from .config import EventThresholds, FootballConfig
 from .detector import Detector
 
@@ -131,6 +131,7 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
                     frame = await asyncio.to_thread(decode_message, data, processed)
                     dets = await asyncio.to_thread(detector.detect, frame)
                     r = analyzer.process(frame, dets)
+                    feed_back(detector, r)
                     processed += 1
                     msg = result_message(analyzer, r, (time.monotonic() - arrived) * 1000, queue.dropped, processed)
                     text = json.dumps(msg, default=_to_builtin)
@@ -169,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--weights", default="yolo11n.pt", help="YOLO weights; use a GPU for bigger models")
     p.add_argument("--imgsz", type=int, default=1280, help="detector input size; the ball needs >= 1280")
     p.add_argument("--rules", choices=["quick", "possession"], default="quick", help="quick: decide from a few frames (default)")
+    p.add_argument("--no-ball-focus", action="store_true", help="always search the whole frame at --imgsz (slower)")
     p.add_argument("--ball-conf", type=float, default=0.05, help="min confidence for ball detections")
     p.add_argument("--device", default="auto", help="auto (default), cpu, mps (Apple Silicon) or a CUDA id like 0")
     p.add_argument("--host", default="127.0.0.1")
@@ -183,7 +185,8 @@ def main(argv: list[str] | None = None) -> int:
     from .detector import UltralyticsDetector
 
     th = EventThresholds(**{f: getattr(a, f) for f in vars(EventThresholds())})
-    app = create_app(lambda: UltralyticsDetector(a.weights, imgsz=a.imgsz, ball_conf=a.ball_conf, device=a.device),
+    app = create_app(lambda: UltralyticsDetector(a.weights, imgsz=a.imgsz, ball_conf=a.ball_conf, device=a.device,
+                                              ball_focus=not a.no_ball_focus),
                      FootballConfig(thresholds=th, rules=a.rules))
     print(f"\n  Open http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port} in Chrome or Edge\n")
     uvicorn.run(app, host=a.host, port=a.port, log_level="warning")

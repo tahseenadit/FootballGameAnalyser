@@ -24,6 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--realtime", action="store_true", help="live mode: drop stale frames to stay current")
     p.add_argument("--max-frames", type=int, default=None)
     p.add_argument("--rules", choices=["quick", "possession"], default="quick", help="quick: decide from a few frames (default)")
+    p.add_argument("--no-ball-focus", action="store_true", help="always search the whole frame at --imgsz (slower)")
     p.add_argument("--ball-conf", type=float, default=0.05, help="min confidence for ball detections")
     p.add_argument("--device", default="auto", help="auto (default), cpu, mps (Apple Silicon) or a CUDA id like 0")
     p.add_argument("--out-video", help="write annotated video (mp4)")
@@ -41,7 +42,8 @@ def main(argv: list[str] | None = None) -> int:
 
     th = EventThresholds(**{f: getattr(a, f) for f in vars(EventThresholds())})
     cfg = FootballConfig(sampler=SamplerConfig(a.fps, a.width, None, a.realtime, a.max_frames), thresholds=th, rules=a.rules)
-    detector = UltralyticsDetector(a.weights, ball_conf=a.ball_conf, device=a.device)
+    detector = UltralyticsDetector(a.weights, ball_conf=a.ball_conf, device=a.device,
+                                              ball_focus=not a.no_ball_focus)
     writer = VideoWriter(a.out_video, a.fps) if a.out_video else None
     source = VideoFileSource(int(a.source) if a.source.isdigit() else a.source)
 
