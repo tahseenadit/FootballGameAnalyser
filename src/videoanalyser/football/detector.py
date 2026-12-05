@@ -67,6 +67,18 @@ class Detector(Protocol):
     def detect(self, frame: Frame) -> list[Detection]: ...
 
 
+def _precision_kwargs(half: bool) -> dict:
+    """FP16 flag for predict(): ultralytics >= 8.4 calls it quantize=16, older versions half=True."""
+    try:
+        from ultralytics.cfg import DEFAULT_CFG_DICT
+
+        if "quantize" in DEFAULT_CFG_DICT:
+            return {"quantize": 16} if half else {}
+    except ImportError:  # pragma: no cover
+        pass
+    return {"half": half}
+
+
 class UltralyticsDetector:
     """YOLO detection + ByteTrack for people; the ball bypasses the tracker.
 
@@ -105,6 +117,7 @@ class UltralyticsDetector:
         device: str | None = None,  # None/"auto": CUDA, then Apple mps, then CPU
         warmup: bool = True,
         search: str = "full",
+        half: bool | None = None,  # FP16; None = on for GPUs (CUDA and Apple mps), off on CPU
         people_imgsz: int = 640,
         focus_size: int = 640,
         reacquire_after: int = 3,
@@ -121,7 +134,9 @@ class UltralyticsDetector:
         self.search, self.people_imgsz, self.focus_size = search, people_imgsz, focus_size
         self.reacquire_after, self.full_every = reacquire_after, full_every
         self.device = resolve_device(device)
-        self.half = self.device not in ("cpu", "mps")  # FP16 on NVIDIA GPUs: ~2x faster
+        # FP16 halves the GPU work on NVIDIA and Apple GPUs; CPUs gain nothing.
+        self.half = (self.device != "cpu") if half is None else bool(half)
+        self._precision = _precision_kwargs(self.half)
         names = self.model.names
         self.class_map = {i: _NAME_MAP[n.lower()] for i, n in names.items() if n.lower() in _NAME_MAP}
         self.ball_classes = [i for i, v in self.class_map.items() if v == "ball"]
@@ -175,7 +190,7 @@ class UltralyticsDetector:
 
     def _predict(self, img: np.ndarray, imgsz: int, conf: float, classes: list[int]):
         return self.model.predict(img, conf=conf, imgsz=imgsz, classes=classes, device=self.device,
-                                  half=self.half, verbose=False)[0]
+                                  **self._precision, verbose=False)[0]
 
     def _focus_window(self, w: int, h: int) -> tuple[int, int, int, int]:
         """Window centred where the ball should be next: last position plus its per-frame motion."""
@@ -219,12 +234,27 @@ class UltralyticsDetector:
             # GPU / Apple: one batched call for both images is cheaper than two calls.
             res, crop = self.model.predict([bgr, window], conf=low, imgsz=self.people_imgsz,
                                            classes=list(self.class_map), device=self.device,
-                                           half=self.half, verbose=False)
+                                           **self._precision, verbose=False)
         else:
             res = self._predict(bgr, self.people_imgsz, low, list(self.class_map))
             crop = self._predict(window, x1 - x0, self.ball_conf, self.ball_classes)
         out = self._split(res, bgr, (0, 0))
         return out + [d for d in self._split(crop, None, (x0, y0)) if d.cls == "ball"]
+
+    def detect_batch(self, frames: list[Frame]) -> list[list[Detection]]:
+        """Several frames in one GPU call (whole-frame search). A GPU finishes a batch of 2-4
+        frames faster than the same frames one by one, so a bigger model can keep the frame rate.
+        Tracking still runs frame by frame, in order."""
+        if self.search != "full" or len(frames) == 1:
+            return [self.detect(f) for f in frames]
+        bgrs = [np.ascontiguousarray(np.asarray(f.image.convert("RGB"))[:, :, ::-1]) for f in frames]
+        low = min(self.ball_conf, 0.1)
+        results = self.model.predict(bgrs, conf=low, imgsz=self.imgsz, classes=list(self.class_map),
+                                     device=self.device, **self._precision, verbose=False)
+        self.stats["full"] += len(frames)
+        h, w = bgrs[-1].shape[:2]
+        self.last_window = (0, 0, w, h)
+        return [self._split(res, bgr, (0, 0)) for res, bgr in zip(results, bgrs)]
 
     def _split(self, res, bgr: np.ndarray | None, offset: tuple[int, int]) -> list[Detection]:
         """Boxes of one prediction shifted by ``offset`` into frame coordinates.
@@ -368,11 +398,11 @@ class RFDETRDetector:
 
 def make_detector(kind: str = "yolo", weights: str | None = None, *, imgsz: int = 1280, ball_conf: float = 0.05,
                   device: str | None = None, search: str = "full", rfdetr_size: str = "medium",
-                  rfdetr_resolution: int | None = None, default_yolo: str = "yolo11n.pt"):
+                  rfdetr_resolution: int | None = None, default_yolo: str = "yolo11n.pt", half: bool | None = None):
     """``kind`` "yolo" (UltralyticsDetector) or "rfdetr" (RFDETRDetector)."""
     if kind == "rfdetr":
         return RFDETRDetector(rfdetr_size, weights, ball_conf=ball_conf, device=device, resolution=rfdetr_resolution)
     if kind == "yolo":
         return UltralyticsDetector(weights or default_yolo, imgsz=imgsz, ball_conf=ball_conf, device=device,
-                                   search=search)
+                                   search=search, half=half)
     raise ValueError(f"unknown detector {kind!r}")

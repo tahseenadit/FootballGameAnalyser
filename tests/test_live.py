@@ -137,3 +137,41 @@ def test_stat_tracks_last_avg_max():
     for v in (10, 30, 20):
         s.add(v)
     assert s.to_dict() == {"last": 20, "avg": 20.0, "max": 30}
+
+
+def test_waiting_frames_are_detected_in_batches_and_answered_in_order():
+    import time as _t
+
+    sizes = []
+
+    class SlowBatchDetector(SimDetector):
+        def detect(self, frame):
+            _t.sleep(0.05)
+            return super().detect(frame)
+
+        def detect_batch(self, frames):
+            sizes.append(len(frames))
+            _t.sleep(0.05)
+            return [SimDetector.detect(self, f) for f in frames]
+
+    app = create_app(SlowBatchDetector, FootballConfig(team_warmup_samples=40), metrics_interval_s=0, batch_size=4)
+    with TestClient(app).websocket_connect("/ws?delay=6&fps=10") as ws:
+        for i in range(12):
+            ws.send_bytes(message(i / FPS))
+        ts = [recv(ws)["t"] for _ in range(12)]
+    assert ts == sorted(ts) and len(ts) == 12
+    assert max(sizes) > 1 and max(sizes) <= 4
+
+
+def test_queue_get_upto_takes_what_is_waiting():
+    import asyncio
+
+    from videoanalyser.frame_queue import DropOldestQueue
+
+    async def go():
+        q = DropOldestQueue(10)
+        for i in range(3):
+            await q.put(i)
+        return await q.get_upto(5)
+
+    assert asyncio.run(go()) == [0, 1, 2]  # does not wait for 5

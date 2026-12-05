@@ -123,12 +123,16 @@ def strategy(detector, cfg: FootballConfig) -> dict:
 
 
 def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | None = None,
-               llm_factory: Callable[[], object] | None = None, metrics_interval_s: float = 1.0):
+               llm_factory: Callable[[], object] | None = None, metrics_interval_s: float = 1.0,
+               batch_size: int = 1):
     """``llm_factory`` (needed for rules="llm") returns an LLMEventDetector per viewer.
 
     Every ``metrics_interval_s`` the page also gets {"type": "metrics", ...}: CPU / memory / GPU
     sampled on a background thread, pipeline timings, queue sizes, the detection strategy and
-    this machine's configuration (0 turns it off)."""
+    this machine's configuration (0 turns it off).
+
+    ``batch_size`` > 1: frames already waiting are detected together in one GPU call (up to
+    that many), which raises throughput on a GPU at the cost of a little latency."""
     from fastapi import FastAPI, WebSocket, WebSocketDisconnect
     from fastapi.responses import HTMLResponse
 
@@ -196,6 +200,7 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
         busy = [0]  # frames being decoded / detected / analysed right now
         mon = await asyncio.to_thread(get_monitor)
         plan = strategy(detector, cfg)
+        plan["gpu_batch"] = f"up to {batch_size} waiting frames per detector call" if batch_size > 1 else "1 frame per call"
 
         async def report() -> None:
             """Sends the performance numbers; reads snapshots only, never measures on the analysis path."""
@@ -214,45 +219,64 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
                     "strategy": plan,
                 }, default=_to_builtin))
 
+        async def detect_items(items, first_index):
+            """Decode and detect one or more frames; several go to the GPU in one batch."""
+            c0 = time.perf_counter()
+            frames = [await asyncio.to_thread(decode_message, data, first_index + i) for i, (data, _) in enumerate(items)]
+            c1 = time.perf_counter()
+            if len(frames) > 1 and hasattr(detector, "detect_batch"):
+                dets = await asyncio.to_thread(detector.detect_batch, frames)
+            else:
+                dets = [await asyncio.to_thread(detector.detect, f) for f in frames]
+            c2 = time.perf_counter()
+            n = len(frames)
+            return frames, dets, (c1 - c0) * 1e3 / n, (c2 - c1) * 1e3 / n
+
         async def worker() -> None:
             processed = 0
             while True:
                 try:
-                    data, arrived = await queue.get()
+                    items = await queue.get_upto(max(1, batch_size))
                 except QueueClosed:
                     return
-                busy[0] = 1
+                busy[0] = len(items)
                 try:
-                    c0 = time.perf_counter()
-                    frame = await asyncio.to_thread(decode_message, data, processed)
-                    c1 = time.perf_counter()
-                    dets = await asyncio.to_thread(detector.detect, frame)
-                    c2 = time.perf_counter()
-                    r = analyzer.process(frame, dets)
-                    feed_back(detector, r)
-                    processed += 1
-                    c3 = time.perf_counter()
-                    msg = result_message(analyzer, r, (time.monotonic() - arrived) * 1000, queue.dropped, processed,
-                                         getattr(detector, "last_window", None))
-                    text = json.dumps(msg, default=_to_builtin)
-                    c4 = time.perf_counter()
-                    stats.frame_done({"decode_ms": (c1 - c0) * 1e3, "detect_ms": (c2 - c1) * 1e3,
-                                      **analyzer.timings, "serialize_ms": (c4 - c3) * 1e3,
-                                      "total_ms": (c4 - c0) * 1e3}, (time.monotonic() - arrived) * 1000)
-                    batch = llm.add(frame.timestamp, r.positions, r.ball) if llm is not None and analyzer.mapper.ready else None
+                    frames, dets_all, decode_ms, detect_ms = await detect_items(items, processed)
                 except Exception as e:  # a bad frame must not kill the session, and must be visible
                     log.exception("frame failed")
                     await send(json.dumps({"type": "error", "fatal": False, "message": f"{type(e).__name__}: {e}"}))
-                    continue
-                finally:
                     busy[0] = 0
-                for ev in r.events:
-                    log.info("[%7.2fs] %s", ev.t, ev.text)
-                await send(text)
-                if batch:
-                    t = asyncio.create_task(judge(batch))
-                    llm_tasks.add(t)
-                    t.add_done_callback(llm_tasks.discard)
+                    continue
+                for frame, dets, (_, arrived) in zip(frames, dets_all, items):
+                    try:
+                        c2 = time.perf_counter()
+                        r = analyzer.process(frame, dets)
+                        feed_back(detector, r)
+                        processed += 1
+                        c3 = time.perf_counter()
+                        msg = result_message(analyzer, r, (time.monotonic() - arrived) * 1000, queue.dropped,
+                                             processed, getattr(detector, "last_window", None))
+                        text = json.dumps(msg, default=_to_builtin)
+                        c4 = time.perf_counter()
+                        stats.frame_done({"decode_ms": decode_ms, "detect_ms": detect_ms, **analyzer.timings,
+                                          "serialize_ms": (c4 - c3) * 1e3,
+                                          "total_ms": decode_ms + detect_ms + (c4 - c2) * 1e3},
+                                         (time.monotonic() - arrived) * 1000)
+                        batch = (llm.add(frame.timestamp, r.positions, r.ball)
+                                 if llm is not None and analyzer.mapper.ready else None)
+                    except Exception as e:
+                        log.exception("frame failed")
+                        await send(json.dumps({"type": "error", "fatal": False, "message": f"{type(e).__name__}: {e}"}))
+                        continue
+                    busy[0] = max(0, busy[0] - 1)
+                    for ev in r.events:
+                        log.info("[%7.2fs] %s", ev.t, ev.text)
+                    await send(text)
+                    if batch:
+                        t = asyncio.create_task(judge(batch))
+                        llm_tasks.add(t)
+                        t.add_done_callback(llm_tasks.discard)
+                busy[0] = 0
 
         def on_worker_done(t: asyncio.Task) -> None:
             if not t.cancelled() and t.exception() is not None:
@@ -302,6 +326,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--llm-fps", type=float, default=5.0, help="frames per second sent to the LLM")
     p.add_argument("--ball-conf", type=float, default=0.05, help="min confidence for ball detections")
     p.add_argument("--device", default="auto", help="auto (default), cpu, mps (Apple Silicon) or a CUDA id like 0")
+    p.add_argument("--batch", type=int, default=1,
+                   help="detect up to this many waiting frames in one GPU call (2-4 lets a bigger model keep the "
+                        "frame rate; see videoanalyser-bench)")
+    p.add_argument("--fp32", action="store_true", help="turn off FP16 on the GPU (on by default for CUDA and mps)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     for f, v in vars(EventThresholds()).items():
@@ -326,8 +354,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  LLM: {a.llm_model} at {a.llm_base_url}")
     app = create_app(lambda: make_detector(a.detector, a.weights, imgsz=a.imgsz, ball_conf=a.ball_conf, device=a.device,
                                            search=search, rfdetr_size=a.rfdetr_size,
-                                           rfdetr_resolution=a.rfdetr_resolution),
-                     FootballConfig(thresholds=th, rules=a.rules), llm_factory)
+                                           rfdetr_resolution=a.rfdetr_resolution, half=False if a.fp32 else None),
+                     FootballConfig(thresholds=th, rules=a.rules), llm_factory, batch_size=a.batch)
     print(f"\n  Open http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port} in Chrome or Edge\n")
     uvicorn.run(app, host=a.host, port=a.port, log_level="warning")
     return 0

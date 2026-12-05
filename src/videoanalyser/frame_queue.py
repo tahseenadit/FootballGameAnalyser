@@ -86,6 +86,17 @@ class DropOldestQueue(Generic[T]):
             self._cond.notify_all()
             return items
 
+    async def get_upto(self, n: int) -> list[T]:
+        """Wait for one item, then also take whatever else is already waiting, up to ``n`` in all."""
+        async with self._cond:
+            while not self._items:
+                if self._closed:
+                    raise QueueClosed
+                await self._cond.wait()
+            items = [self._items.popleft() for _ in range(min(n, len(self._items)))]
+            self._cond.notify_all()
+            return items
+
     async def close(self) -> None:
         async with self._cond:
             self._closed = True
