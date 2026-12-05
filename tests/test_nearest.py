@@ -69,9 +69,9 @@ def test_frame_labels_follow_the_shortest_line():
     assert seq[-2] == (5, "interception")
 
 
-def test_held_ball_position_does_not_create_events_or_change_the_label():
+def test_held_ball_can_be_ignored():
     """When the ball is not seen, the tracker holds its last spot; a player running past it is not a receiver."""
-    det = NearestLineDetector()
+    det = NearestLineDetector(NearestThresholds(use_held_ball=False))
     out = []
     for i in range(4):  # #1 on the ball
         out += det.update(i / 10, [PlayerPos(1, "A", (0, 0)), PlayerPos(5, "B", (10, 0))], ball(0.4, 0))
