@@ -315,3 +315,33 @@ def test_ball_shaped_things_off_the_pitch_are_rejected():
     on_line = Detection("ball", (640, 301, 652, 313), 0.9)  # on the far touchline
     assert not plausible_ball(img, in_crowd, 100, pitch=pitch)
     assert plausible_ball(img, on_grass, 100, pitch=pitch) and plausible_ball(img, on_line, 100, pitch=pitch)
+
+
+def test_teams_recover_when_first_frames_were_a_bad_sample():
+    """Teams learned from the wrong scene (e.g. sharing started on a replay) are refitted from recent players."""
+    from videoanalyser.football.teams import TeamClassifier
+    from videoanalyser.football.types import Detection
+
+    def frame_with(colors):
+        img = Image.new("RGB", (100 * len(colors), 200), (40, 140, 50))
+        from PIL import ImageDraw
+
+        d = ImageDraw.Draw(img)
+        dets = []
+        for k, c in enumerate(colors):
+            d.rectangle((k * 100 + 30, 40, k * 100 + 70, 190), fill=c)
+            dets.append(Detection("player", (k * 100 + 30, 40, k * 100 + 70, 190), 0.9, 1000 + k))
+        return img, dets
+
+    tc = TeamClassifier(warmup=20)
+    bad = [(250, 250, 0)] * 3 + [(120, 0, 160)] * 3 + [(0, 200, 220)] * 2  # a different scene's colours
+    for _ in range(3):
+        tc.assign(*frame_with(bad))
+    assert tc.fitted
+    match = [(200, 30, 30)] * 4 + [(150, 200, 240)] * 4  # the real kits: red and light blue
+    out = {}
+    for f in range(60):
+        out = tc.assign(*frame_with(match))
+    assert tc.refits >= 1
+    teams = [out[i] for i in range(8)]
+    assert None not in teams and len(set(teams[:4])) == 1 and len(set(teams[4:])) == 1 and teams[0] != teams[4]

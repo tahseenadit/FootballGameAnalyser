@@ -9,7 +9,7 @@ single bad crop does not flip a player.
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 
 import numpy as np
 from PIL import Image
@@ -54,8 +54,18 @@ def kmeans(x: np.ndarray, k: int = 2, iters: int = 50, seed: int = 0) -> tuple[n
 
 class TeamClassifier:
     def __init__(self, warmup: int = 60, outlier_factor: float = 3.0, team_names: tuple[str, str] = ("A", "B"),
-                 sure_votes: int = 3, sure_share: float = 0.75):
+                 sure_votes: int = 3, sure_share: float = 0.75, refit_every: int = 200, recent: int = 600,
+                 bad_share: float = 0.5):
         self.sure_votes, self.sure_share = sure_votes, sure_share
+        # Kits are learned from the first frames, which can be a bad sample (a replay, a close-up,
+        # the share starting on another scene). So colours keep being collected and the teams are
+        # refitted every ``refit_every`` frames, and at once when more than ``bad_share`` of the
+        # players stop matching either team.
+        self.refit_every, self.bad_share = refit_every, bad_share
+        self._recent: deque = deque(maxlen=recent)
+        self._unmatched: deque = deque(maxlen=30)  # per frame: share of players matching no team
+        self._since_fit = 0
+        self.refits = 0
         self.warmup = warmup
         self.outlier_factor = outlier_factor
         self.team_names = team_names
@@ -109,6 +119,7 @@ class TeamClassifier:
         """Return team per detection index (and update per-track votes)."""
         out: dict[int, str | None] = {}
         colors = {i: jersey_color(image, d) for i, d in enumerate(players)}
+        self._recent.extend(c for c in colors.values() if c is not None)
         if not self.fitted:
             self._samples.extend(c for c in colors.values() if c is not None)
             if len(self._samples) >= self.warmup:
@@ -116,9 +127,15 @@ class TeamClassifier:
                 self._samples.clear()
             else:
                 return {i: None for i in colors}
+        raw = {i: (self.predict_color(c) if c is not None else None) for i, c in colors.items()}
+        seen = [raw[i] for i, c in colors.items() if c is not None]
+        if seen:
+            self._unmatched.append(sum(t is None for t in seen) / len(seen))
+        self._maybe_refit()
+        if self._since_fit == 0:  # just refitted: judge this frame with the new colours
+            raw = {i: (self.predict_color(c) if c is not None else None) for i, c in colors.items()}
         for i, d in enumerate(players):
-            c = colors[i]
-            team = self.predict_color(c) if c is not None else None
+            team = raw[i]
             if d.track_id is not None:
                 votes = self._votes[d.track_id]
                 if not _overlapped(d, players):  # a crop that shows two players mixes two kits: no vote
@@ -128,6 +145,18 @@ class TeamClassifier:
                 team = max(known)[1] if known and max(known)[0] >= votes[None] * 0.25 else None
             out[i] = team
         return out
+
+    def _maybe_refit(self) -> None:
+        self._since_fit += 1
+        bad = (len(self._unmatched) == self._unmatched.maxlen and self._since_fit >= 30
+               and float(np.mean(self._unmatched)) > self.bad_share)
+        if (bad or self._since_fit >= self.refit_every) and len(self._recent) >= self.warmup:
+            self.fit(np.array(self._recent))
+            self.refits += 1
+            self._since_fit = 0
+            if bad:  # the old colours were wrong: so were the votes made with them
+                self._votes.clear()
+                self._unmatched.clear()
 
     def sure(self, track_id: int | None) -> bool:
         """True when this track has enough agreeing colour votes to trust its team."""
