@@ -15,6 +15,7 @@ Implement ``Detector.detect`` to plug in anything else.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Protocol
 
 import numpy as np
@@ -79,6 +80,9 @@ def _precision_kwargs(half: bool) -> dict:
     return {"half": half}
 
 
+RTDETR_BALL_CONF = 0.4
+
+
 class UltralyticsDetector:
     """YOLO detection + ByteTrack for people; the ball bypasses the tracker.
 
@@ -112,8 +116,8 @@ class UltralyticsDetector:
         weights: str = "yolo11m.pt",
         tracker: str = "bytetrack.yaml",
         player_conf: float = 0.25,
-        ball_conf: float = 0.05,
-        imgsz: int = 1280,  # full search: the ball needs resolution, ~4 px at 640 is invisible
+        ball_conf: float | None = None,  # None: 0.05 for YOLO, 0.4 for RT-DETR
+        imgsz: int | None = None,  # None: 1280 for YOLO (the ball needs resolution), 640 for RT-DETR
         device: str | None = None,  # None/"auto": CUDA, then Apple mps, then CPU
         warmup: bool = True,
         search: str = "full",
@@ -124,19 +128,31 @@ class UltralyticsDetector:
         full_every: int = 20,
     ) -> None:
         try:
-            from ultralytics import YOLO
+            from ultralytics import RTDETR, YOLO
         except ImportError as e:  # pragma: no cover - optional dependency
             raise RuntimeError("Detector needs ultralytics: pip install 'videoanalyser[football]'") from e
         if search not in ("window", "focus", "full"):
             raise ValueError(f"unknown search mode {search!r}")
-        self.model = YOLO(weights)
+        # RT-DETR (Baidu's real-time detection transformer) runs through the same ultralytics API:
+        # rtdetr-l.pt / rtdetr-x.pt, or an exported .onnx of it. Everything after detection is unchanged.
+        self.is_rtdetr = "rtdetr" in os.path.basename(str(weights)).lower()
+        self.model = RTDETR(weights) if self.is_rtdetr else YOLO(weights, task="detect")
+        # RT-DETR is sure about the real ball (~0.7) and unsure about ball-like things (<= 0.3), so it
+        # needs a higher floor than YOLO, whose real ball can score under 0.2. It is trained at 640.
+        if ball_conf is None:
+            ball_conf = RTDETR_BALL_CONF if self.is_rtdetr else 0.05
+        if imgsz is None:
+            imgsz = 640 if self.is_rtdetr else 1280
         self.player_conf, self.ball_conf, self.imgsz = player_conf, ball_conf, imgsz
         self.search, self.people_imgsz, self.focus_size = search, people_imgsz, focus_size
         self.reacquire_after, self.full_every = reacquire_after, full_every
         self.device = resolve_device(device)
-        # FP16 by default only on NVIDIA. On Apple mps it is opt-in (--fp16): faster, but it changes
-        # the low-confidence ball detections the labels depend on.
-        self.half = (self.device not in ("cpu", "mps")) if half is None else bool(half)
+        # FP16 by default on NVIDIA. On Apple mps it is opt-in for YOLO (--fp16): faster, but it changes
+        # the low-confidence ball detections the labels depend on. RT-DETR's ball scores are high, so
+        # it is quantized to FP16 on mps by default (--fp32 turns it off).
+        if half is None:
+            half = self.device != "cpu" and (self.device != "mps" or self.is_rtdetr)
+        self.half = bool(half)
         self._precision = _precision_kwargs(self.half)
         names = self.model.names
         self.class_map = {i: _NAME_MAP[n.lower()] for i, n in names.items() if n.lower() in _NAME_MAP}
@@ -169,11 +185,12 @@ class UltralyticsDetector:
         mode = {"full": f"whole frame at {self.imgsz} px every frame",
                 "window": f"{self.focus_size} px zoom window following the ball, full {self.imgsz} px search when lost",
                 "focus": f"whole frame at {self.people_imgsz} px + {self.focus_size} px ball window"}[self.search]
-        return {"detector": f"YOLO {getattr(self.model, 'ckpt_path', None) or ''}".strip(),
+        arch = "RT-DETR" if self.is_rtdetr else "YOLO"
+        return {"detector": f"{arch} {getattr(self.model, 'ckpt_path', None) or ''}".strip(),
                 "device": self.device + (" (FP16)" if self.half else ""),
                 "search": mode,
-                "players": f"YOLO person boxes (conf >= {self.player_conf}) + ByteTrack ids",
-                "ball_detect": f"YOLO sports ball (conf >= {self.ball_conf}), not tracked by ByteTrack",
+                "players": f"{arch} person boxes (conf >= {self.player_conf}) + ByteTrack ids",
+                "ball_detect": f"{arch} sports ball (conf >= {self.ball_conf}), not tracked by ByteTrack",
                 "last_pass": "full" if self.last_window and self.last_window[:2] == (0, 0) else "window"}
 
     def hint_ball(self, xy: tuple[float, float] | None) -> None:
@@ -397,12 +414,15 @@ class RFDETRDetector:
         return out
 
 
-def make_detector(kind: str = "yolo", weights: str | None = None, *, imgsz: int = 1280, ball_conf: float = 0.05,
+def make_detector(kind: str = "yolo", weights: str | None = None, *, imgsz: int | None = None,
+                  ball_conf: float | None = None,
                   device: str | None = None, search: str = "full", rfdetr_size: str = "medium",
                   rfdetr_resolution: int | None = None, default_yolo: str = "yolo11n.pt", half: bool | None = None):
-    """``kind`` "yolo" (UltralyticsDetector) or "rfdetr" (RFDETRDetector)."""
+    """``kind`` "yolo" (UltralyticsDetector), "rtdetr" (UltralyticsDetector with rtdetr-l.pt) or "rfdetr"."""
     if kind == "rfdetr":
-        return RFDETRDetector(rfdetr_size, weights, ball_conf=ball_conf, device=device, resolution=rfdetr_resolution)
+        return RFDETRDetector(rfdetr_size, weights, ball_conf=0.05 if ball_conf is None else ball_conf, device=device, resolution=rfdetr_resolution)
+    if kind == "rtdetr":
+        kind, default_yolo = "yolo", "rtdetr-l.pt"
     if kind == "yolo":
         return UltralyticsDetector(weights or default_yolo, imgsz=imgsz, ball_conf=ball_conf, device=device,
                                    search=search, half=half)

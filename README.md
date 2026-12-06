@@ -178,6 +178,39 @@ The side panel's "Performance" section updates every second. Click its title to 
 - **How things are found now**: detector, device, search mode, ball filters, team method, camera compensation and event rules.
 - **This computer**: OS, CPU model, cores, RAM, GPU, and the Python, torch and ultralytics versions.
 
+### RT-DETR, quantized to FP16 (`--detector rtdetr`)
+
+[RT-DETR](https://docs.ultralytics.com/models/rtdetr/) (Baidu's real-time detection transformer) runs through the same ultralytics package, so nothing new to install. Ball, teams, lines and the pass / dribble / interception labels use exactly the same rules as with YOLO.
+
+```bash
+videoanalyser-live --detector rtdetr                 # rtdetr-l.pt at 640 px, FP16 on the Apple GPU (mps)
+videoanalyser-live --detector rtdetr --fp32          # full precision
+videoanalyser-live --detector rtdetr --weights rtdetr-x.pt
+videoanalyser-bench --weights yolo11n.pt rtdetr-l.pt --batch 1 --fp16   # compare on your machine
+```
+
+What changes with RT-DETR:
+
+- It runs at 640 px, the size it was trained at. It still finds a distant ball there.
+- It is confident about the real ball (about 0.7) and unsure about ball-like objects in the stadium (0.3 or less), so the ball threshold is 0.4 instead of 0.05 (`--ball-conf` to change).
+- It is quantized to FP16 on mps by default. INT8 (ONNX dynamic quantization) lost every detection and was not faster, and CoreML export does not work with torch 2.15, so FP16 is the quantization that works on a Mac.
+- It is much heavier than yolo11n: on a 4-core CPU, rtdetr-l at 640 takes about 4.4 times as long per frame as yolo11n at 1280 (429 ms vs 98 ms). Expect a lower frame rate than yolo11n on a MacBook Air; check with `videoanalyser-bench`.
+
+#### Delayed view with keyframes (`--keyframe-every`)
+
+RT-DETR can't keep up with 20 frames a second on a laptop, but with the video shown a few seconds late it doesn't have to see every frame:
+
+```bash
+videoanalyser-live --detector rtdetr --keyframe-every 3                          # open http://localhost:8000/?delay=12
+videoanalyser-live --detector rtdetr --keyframe-every 3 --fill-weights yolo11n.pt  # yolo11n on every frame too
+```
+
+- RT-DETR runs on every 3rd frame (the keyframes).
+- The frames between wait for the next keyframe and are then filled in from both sides: each player's box moves in a straight line between its two keyframe positions (matched by tracker id), and so does the ball, if the jump between them is physically possible.
+- Lines and pass / dribble / interception labels are drawn on every frame with the same rules, from the filled-in positions.
+- With `--fill-weights yolo11n.pt`, yolo11n also runs on every frame: players come from it, and between keyframes the ball takes yolo11n's real position when it lies on the RT-DETR path. RT-DETR wins on the ball whenever they disagree. This costs a yolo11n pass per frame on top.
+- Set the page's Delay to about 12 s (the `?delay=12` address does it). If the status bar warns that analysis is slower than the delay, use `--keyframe-every 4`.
+
 ### More accurate detection: RF-DETR (`--detector rfdetr`)
 
 Because the page shows the video a few seconds late, the server has time for a slower but more accurate detector. [RF-DETR](https://github.com/roboflow/rf-detr) (Roboflow, Apache 2.0) is a detection transformer that does better than YOLO on small objects, like a distant ball:
