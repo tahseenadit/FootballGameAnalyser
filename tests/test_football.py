@@ -287,14 +287,11 @@ def test_zoom_window_is_centred_on_the_path_and_stays_inside_the_frame():
     assert zoom_window((5, 5), 1280, 716, 320) == (0, 0, 320, 320)
 
 
-def test_zoom_detector_maps_window_balls_back_to_the_frame(monkeypatch):
-    """Players come from the whole frame, the ball from the enlarged window, in frame pixels.
-    While the ball is lost, zoomed pitch tiles are searched a few at a time."""
+def _fake_zoom_detector(monkeypatch, calls, **kw):
     pytest.importorskip("ultralytics")
     import ultralytics
 
     from videoanalyser.football import detector as det_mod
-    from videoanalyser.football.ball import BallPath
 
     class Res:
         def __init__(self, rows):
@@ -304,8 +301,6 @@ def test_zoom_detector_maps_window_balls_back_to_the_frame(monkeypatch):
                 data = torch.tensor(rows, dtype=torch.float32).reshape(-1, 6)
             self.boxes = B()
 
-    calls = []
-
     class FakeYOLO:
         names = {0: "person", 32: "sports ball"}
 
@@ -313,9 +308,12 @@ def test_zoom_detector_maps_window_balls_back_to_the_frame(monkeypatch):
             pass
 
         def predict(self, imgs, **k):
-            calls.append((len(imgs), k["imgsz"]))
-            assert all(i.shape[:2] == (640, 640) for i in imgs[1:])  # 320 px windows enlarged 2x
-            # frame: one player and a weak "ball" (ignored); every window: a ball in its centre
+            imgs = imgs if isinstance(imgs, list) else [imgs]
+            calls.append((len(imgs), k["imgsz"], [i.shape[0] for i in imgs]))
+            if k.get("classes") == [32]:  # a window on its own
+                return [Res([[i.shape[1] / 2 - 10, i.shape[0] / 2 - 10, i.shape[1] / 2 + 10, i.shape[0] / 2 + 10,
+                              0.5, 32]]) for i in imgs]
+            # frame: one player and a "ball" (ignored); every window: a ball in its centre
             return [Res([[100, 100, 120, 160, 0.9, 0], [600, 300, 606, 306, 0.9, 32]])] + \
                 [Res([[310, 310, 330, 330, 0.5, 32]]) for _ in imgs[1:]]
 
@@ -325,16 +323,49 @@ def test_zoom_detector_maps_window_balls_back_to_the_frame(monkeypatch):
 
     monkeypatch.setattr(ultralytics, "YOLO", FakeYOLO)
     monkeypatch.setattr(det_mod.ZoomDetector, "_make_tracker", staticmethod(lambda t: FakeTracker()))
-    d = det_mod.ZoomDetector(device="cpu", warmup=False, tiles_per_frame=4)
+    return det_mod.ZoomDetector(device="cpu", warmup=False, **kw)
+
+
+def test_zoom_detector_maps_window_balls_back_to_the_frame(monkeypatch):
+    """Players come from the whole frame, the ball from the enlarged window, in frame pixels.
+    While the ball is lost, zoomed pitch tiles are searched a few at a time."""
+    from videoanalyser.football.ball import BallPath
+
+    calls = []
+    d = _fake_zoom_detector(monkeypatch, calls, tiles_per_frame=4)
     frame = Frame(0, 1.0, Image.new("RGB", (1280, 716)))
     out = d.detect(frame)  # no path yet: the first 4 tiles
-    assert calls[-1] == (5, 640) and d.last_mode == "search"
+    assert [c[:2] for c in calls[-2:]] == [(1, 640), (4, 640)] and d.last_mode == "search"
     assert [b.center for b in out if b.cls == "ball"] == [(160, 160), (480, 160), (800, 160), (1120, 160)]
     d.detect(frame)  # the sweep goes on with the next tiles
-    assert calls[-1] == (5, 640)
+    assert calls[-1][:2] == (4, 640)
     d.hint_ball(BallPath(1.0, (700.0, 250.0), (0.0, 0.0), 0.5))
     out = d.detect(frame)
-    assert calls[-1] == (2, 640) and d.last_window == (540, 90, 860, 410) and d.last_mode == "zoom"
+    assert [c[:2] for c in calls[-2:]] == [(1, 640), (1, 640)]  # frame for players, window for the ball
+    assert d.last_window == (540, 90, 860, 410) and d.last_mode == "zoom"
     balls = [o for o in out if o.cls == "ball"]
     assert [b.center for b in balls] == [pytest.approx((700, 250))]  # window centre, back in frame pixels
     assert [o.track_id for o in out if o.cls == "player"] == [7]
+
+
+def test_window_grows_after_misses(monkeypatch):
+    from videoanalyser.football.ball import BallPath
+
+    calls = []
+    d = _fake_zoom_detector(monkeypatch, calls)
+    path = BallPath(0.0, (640.0, 358.0), (0.0, 0.0), 0.5)
+
+    def step(i, seen):
+        f = Frame(i, i * 0.05, Image.new("RGB", (1280, 716)))
+        p = d.prepare(f)
+        d.detect_prepared(p)
+        d.hint_ball(path, seen=seen, t=f.timestamp)
+        return p.windows[0][2] - p.windows[0][0], p.crops[0].shape[0]
+
+    d.hint_ball(path)
+    assert step(0, False) == (320, 640)  # normal: 320 px enlarged 2x
+    assert step(1, False) == (480, 960)  # one miss: wider, still 2x
+    assert step(2, False) == (640, 1280)
+    assert calls[-1][1] == 1280  # its own call at its own size
+    assert step(3, True) == (640, 1280)  # found again ...
+    assert step(4, True) == (320, 640)  # ... back to normal

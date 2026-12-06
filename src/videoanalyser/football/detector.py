@@ -12,7 +12,8 @@ Each frame, while the ball is being followed:
 * a window of a quarter of the frame width (320 px of 1280), centred where the ball's
   path predicts it, enlarged 2x to 640 px -> ball candidates.
 
-Both go to the model in one call. When the ball is lost (no path), the pitch is
+They go to the model as two calls (batched, the frame would be padded to a square).
+When the ball is lost (no path), the pitch is
 searched with the same 2x zoom: it is cut into windows-sized tiles (only tiles that are
 mostly pitch), and a few tiles are searched per frame alongside the players, so a
 full sweep takes a few frames and each frame costs about as much as one 1280 px pass.
@@ -22,6 +23,7 @@ A whole-frame pass at 1280 px could not see the ball at all on a test frame.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Protocol
 
 import cv2
@@ -95,6 +97,17 @@ def zoom_window(center: tuple[float, float], w: int, h: int, size: int) -> tuple
     return x0, y0, x0 + size, y0 + size
 
 
+@dataclass
+class Prepared:
+    """A frame ready for the model: pixels, ball windows (frame px) and their enlarged crops."""
+
+    frame: Frame
+    bgr: np.ndarray
+    windows: list[tuple[int, int, int, int]]
+    crops: list[np.ndarray]
+    mode: str  # "zoom" (following the path) or "search" (sweeping tiles)
+
+
 class ZoomDetector:
     """yolo11n + ByteTrack for players; the ball in a zoom window on its predicted path.
 
@@ -108,11 +121,15 @@ class ZoomDetector:
         weights: str = "yolo11n.pt",
         tracker: str = "bytetrack.yaml",
         player_conf: float = 0.25,
-        ball_conf: float = 0.25,  # in the 2x window: real ball ~0.5, boots and socks mostly < 0.1
+        # In the 2x window the real ball scored 0.1-0.6 depending on where it sat in the window
+        # (found in 25 of 30 test windows at 0.1, only 11 at 0.25), while nothing else in a
+        # 320 px window reached 0.1.
+        ball_conf: float = 0.1,
         people_imgsz: int = 640,  # whole frame, for the players
         zoom: float = 2.0,  # window enlargement; 3x enlarges the blur too and lets boots win
         window_frac: float = 0.25,  # window side as a share of the frame width (320 of 1280)
         tiles_per_frame: int = 4,  # zoomed pitch tiles searched per frame while the ball is lost
+        grow_fracs: tuple[float, ...] = (0.375, 0.5),  # after 1, 2+ misses: 480, 640 px of 1280
         device: str | None = None,  # None/"auto": CUDA, then Apple mps, then CPU
         half: bool | None = None,  # FP16; None = on for CUDA only (on mps it shifts weak ball scores)
         warmup: bool = True,
@@ -126,6 +143,9 @@ class ZoomDetector:
         self.player_conf, self.ball_conf = player_conf, ball_conf
         self.people_imgsz, self.zoom, self.window_frac = people_imgsz, zoom, window_frac
         self.tiles_per_frame = tiles_per_frame
+        self.grow_fracs = tuple(grow_fracs)
+        self._misses = 0  # frames in a row the ball was not seen in the window
+        self.last_side = 0
         self._tile_cursor = 0
         self.device = resolve_device(device)
         self.half = (self.device not in ("cpu", "mps")) if half is None else bool(half)
@@ -159,42 +179,66 @@ class ZoomDetector:
         win = round(self.people_imgsz / self.zoom)
         return {"detector": f"YOLO {self.weights}",
                 "device": self.device + (" (FP16)" if self.half else ""),
-                "search": f"players: whole frame at {self.people_imgsz} px; ball: {win} px window on its path, "
-                          f"enlarged {self.zoom:g}x; when lost, {self.tiles_per_frame} zoomed pitch tiles per frame",
+                "search": f"players: whole frame at {self.people_imgsz} px; ball: window on its path enlarged "
+                          f"{self.zoom:g}x, {win} px, bigger after a miss; "
+                          f"when lost, {self.tiles_per_frame} zoomed pitch tiles per frame",
+                "ball_window_px": self.last_side if self.last_mode == "zoom" else None,
                 "players": f"YOLO person boxes (conf >= {self.player_conf}) + ByteTrack ids",
                 "ball_detect": f"YOLO sports ball (conf >= {self.ball_conf} in the zoomed window), not tracked by ByteTrack",
                 "last_pass": self.last_mode}
 
-    def hint_ball(self, path) -> None:
-        """The ball tracker's path after the last frame (``BallPath``), or None when the ball is lost."""
+    def hint_ball(self, path, seen: bool = True, t: float | None = None) -> None:
+        """After each frame: the ball tracker's path (``BallPath``, None = lost) and whether the
+        ball was seen in that frame. After a miss the next window grows a step (2x zoom kept)."""
         self._path = path
+        self._misses = 0 if path is None or seen else self._misses + 1
 
-    def detect(self, frame: Frame) -> list[Detection]:
+    def window_side(self, w: int) -> int:
+        """Window side for the next frame, in frame pixels: bigger after each missed frame."""
+        frac = self.grow_fracs[min(self._misses, len(self.grow_fracs)) - 1] if self._misses else self.window_frac
+        return max(8, round(w * frac))
+
+    def prepare(self, frame: Frame) -> Prepared:
+        """CPU part: pixels, window placement and enlarged crops. Can run while the model is busy
+        with the previous frame (the window then comes from the path one frame older)."""
         bgr = np.ascontiguousarray(np.asarray(frame.image.convert("RGB"))[:, :, ::-1])
         h, w = bgr.shape[:2]
-        side = max(8, round(w * self.window_frac))
-        out = round(side * self.zoom)
-        if self._path is None:  # lost: sweep the pitch with zoomed tiles
-            self.stats["search"] += 1
-            self.last_mode, self.last_window = "search", None
-            windows = self._next_tiles(frame, w, h, side)
+        path = self._path
+        if path is None:  # lost: sweep the pitch with zoomed tiles
+            side = max(8, round(w * self.window_frac))
+            windows, mode = self._next_tiles(frame, w, h, side), "search"
         else:
-            self.stats["zoom"] += 1
-            self.last_mode = "zoom"
-            windows = [zoom_window(self._path.at(frame.timestamp), w, h, side)]
-            self.last_window = windows[0]
-        crops = [cv2.resize(np.ascontiguousarray(bgr[y0:y1, x0:x1]), (out, out), interpolation=cv2.INTER_CUBIC)
-                 for x0, y0, x1, y1 in windows]
-        low = 0.1  # ByteTrack's low-score association uses weak person boxes too
-        if out == self.people_imgsz:  # one call for the frame and all windows
-            results = self._predict([bgr, *crops], self.people_imgsz, low, list(self.class_map))
-            people, balls = results[0], results[1:]
-        else:
-            people = self._predict([bgr], self.people_imgsz, low, list(self.class_map))[0]
-            balls = [self._predict([c], out, self.ball_conf, self.ball_classes)[0] for c in crops]
-        dets = [d for d in self._split(people, bgr, (0, 0), 1.0) if d.cls != "ball"]
-        for res, (x0, y0, x1, y1) in zip(balls, windows):
-            dets += [d for d in self._split(res, None, (x0, y0), (x1 - x0) / out) if d.cls == "ball"]
+            side = self.window_side(w)
+            windows, mode = [zoom_window(path.at(frame.timestamp), w, h, side)], "zoom"
+        crops = []
+        for x0, y0, x1, y1 in windows:
+            out = round((x1 - x0) * self.zoom)
+            crops.append(cv2.resize(np.ascontiguousarray(bgr[y0:y1, x0:x1]), (out, out),
+                                    interpolation=cv2.INTER_CUBIC))
+        return Prepared(frame, bgr, windows, crops, mode)
+
+    def detect(self, frame: Frame) -> list[Detection]:
+        return self.detect_prepared(self.prepare(frame))
+
+    def detect_prepared(self, p: Prepared) -> list[Detection]:
+        """Model part: players on the whole frame, ball candidates in the windows, in frame pixels."""
+        self.stats[p.mode] += 1
+        self.last_mode = p.mode
+        self.last_window = p.windows[0] if p.mode == "zoom" else None
+        if p.mode == "zoom":
+            self.last_side = p.windows[0][2] - p.windows[0][0]
+        # Separate calls: batched with the square windows, the 1280x716 frame would be padded to a
+        # square too (640x640 instead of 640x384, ~1.7x the work). Same-size windows share a call.
+        people = self._predict([p.bgr], self.people_imgsz, 0.1, list(self.class_map))[0]  # 0.1: ByteTrack
+        balls: dict[int, object] = {}
+        for size in sorted({c.shape[0] for c in p.crops}):
+            idx = [i for i, c in enumerate(p.crops) if c.shape[0] == size]
+            res = self._predict([p.crops[i] for i in idx], size, self.ball_conf, self.ball_classes)
+            balls.update(zip(idx, res))
+        dets = [d for d in self._split(people, p.bgr, (0, 0), 1.0) if d.cls != "ball"]
+        for i, (x0, y0, x1, y1) in enumerate(p.windows):
+            dets += [d for d in self._split(balls[i], None, (x0, y0), (x1 - x0) / p.crops[i].shape[1])
+                     if d.cls == "ball"]
         return dets
 
     def _next_tiles(self, frame: Frame, w: int, h: int, side: int) -> list[tuple[int, int, int, int]]:

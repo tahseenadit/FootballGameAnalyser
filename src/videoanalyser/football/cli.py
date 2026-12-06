@@ -18,7 +18,7 @@ from .overlay import VideoWriter, to_json, to_webvtt
 def add_detector_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--weights", default="yolo11n.pt", help="YOLO weights (default yolo11n.pt)")
     p.add_argument("--zoom", type=float, default=2.0, help="ball window enlargement (default 2)")
-    p.add_argument("--ball-conf", type=float, default=0.25, help="min ball confidence in the zoomed window (default 0.25)")
+    p.add_argument("--ball-conf", type=float, default=0.1, help="min ball confidence in the zoomed window (default 0.1)")
     p.add_argument("--device", default="auto", help="auto (default), cpu, mps (Apple Silicon) or a CUDA id like 0")
     p.add_argument("--fp16", action="store_true", help="FP16 on Apple mps too (on by default for CUDA)")
     p.add_argument("--fp32", action="store_true", help="turn off FP16 on CUDA")

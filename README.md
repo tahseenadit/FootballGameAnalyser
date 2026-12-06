@@ -24,8 +24,12 @@ Enlarging a small window around the ball 2x did: 0.49 and 0.51 on the same two f
 
 So every frame:
 
-- a window a quarter of the frame wide (320 px of 1280), centred where the ball's path says it is now, is enlarged 2x to 640 px and searched for the ball (min confidence 0.25);
-- it goes to the model in the same call as the 640 px whole frame for the players.
+- a window a quarter of the frame wide (320 px of 1280), centred where the ball's path says it is now, is enlarged 2x to 640 px and searched for the ball;
+- the ball's score in the window depends a lot on where it sits in it (0.03 to 0.6 on the same frame), so the minimum is 0.1: that found the ball in 25 of 30 test windows (0.25 found it in 11), and nothing else in a 320 px window reached 0.1;
+- after a frame without the ball, the next window grows (480 px, then 640 px, still 2x), and goes back to 320 px once the ball is found;
+- the window and the 640 px whole frame for the players are two model calls: batched together, the frame would be padded to a square (about 1.7x the work).
+
+With a GPU (`--pipeline auto`), the next frame is decoded and its window cut while the model works on the current one, using the ball's path from one frame earlier. On a CPU both stages compete for the same cores (8.5 vs 6.9 frames/s measured on 4 cores), so it is off there.
 
 ### 3. The ball's path
 
@@ -49,7 +53,7 @@ A new player must hold the shortest line for 2 frames, be within 3 m of the ball
 
 ```bash
 videoanalyser-live --weights yolo11s.pt   # bigger model, same strategy
-videoanalyser-live --zoom 2 --ball-conf 0.25 --device mps --fp16
+videoanalyser-live --zoom 2 --ball-conf 0.1 --device mps --fp16 --pipeline on
 videoanalyser-football match.mp4 --out-video labelled.mp4 --out-json events.json   # a video file
 ```
 
@@ -77,5 +81,6 @@ The side panel's "Performance" section updates every second. Click its title to 
 ## Limits
 
 - The zoom only helps where the window is. If the ball is lost for over 1 s, finding it again takes a sweep of a few frames.
-- A ball-like thing that stays inside the window (a boot, a sock) could be followed instead of the ball; the confidence floor of 0.25 and the pitch / size checks keep this rare.
+- A ball-like thing that stays inside the window (a boot, a sock) could be followed instead of the ball; the path gate and the pitch / size checks keep this rare.
+- A smaller window for easy stretches (160 px enlarged to 320) was tried and dropped: it lost the ball (scores 0 to 0.13) because the model sees too little around it.
 - Footage rights: match broadcasts are copyrighted. Use your own or licensed clips.

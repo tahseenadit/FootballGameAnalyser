@@ -92,7 +92,8 @@ def feed_back(detector, r: FrameResult) -> None:
     """Tell the detector where the ball's path goes (steers its zoom window); None = lost."""
     hint = getattr(detector, "hint_ball", None)
     if hint is not None:
-        hint(r.ball.path if r.ball is not None else None)
+        hint(r.ball.path if r.ball is not None else None, seen=bool(r.ball and r.ball.observed),
+             t=r.frame.timestamp)
 
 
 @dataclass
