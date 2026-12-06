@@ -99,6 +99,8 @@ const COLORS = { pass: "#4cc38a", dribble: "#f0b429", interception: "#ef5b5b" };
 
 // Settings are read when sharing starts.
 let S = { fps: 10, width: 1280, quality: 0.85, delay: 6 };
+// The server can suggest settings in the address, e.g. /?delay=12 for keyframe mode.
+for (const [k, v] of new URLSearchParams(location.search)) if (["delay", "fps", "width"].includes(k) && $(k)) $(k).value = v;
 let stream = null, ws = null, timer = null, t0 = 0, inFlight = 0, sent = 0;
 const CAPTURE_FPS = 25, MAX_FPS = 25;
 let rate = 10, lastSentT = -1, rateTimer = null, procCountAtAdjust = 0;
