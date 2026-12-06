@@ -1,7 +1,7 @@
 import numpy as np
 
 from videoanalyser.config import SamplerConfig
-from videoanalyser.frame_queue import DropOldestQueue, QueueClosed
+from videoanalyser.frame_queue import DropOldestQueue
 from videoanalyser.sampler import FrameSampler, SyntheticSource
 
 

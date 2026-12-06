@@ -20,14 +20,3 @@ class Frame:
     @property
     def height(self) -> int:
         return self.image.height
-
-
-@dataclass(frozen=True)
-class FrameDescription:
-    """Short (2-3 word) description produced by the VLM for one frame."""
-
-    index: int
-    timestamp: float
-    text: str
-    latency_s: float = 0.0
-    batch_id: int = -1  # which scheduler request produced it

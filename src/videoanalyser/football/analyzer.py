@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import statistics
 import time
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Iterable
@@ -14,17 +15,13 @@ from PIL import Image
 from ..frame_queue import DropOldestQueue, QueueClosed
 from ..frames import Frame
 from ..sampler import FrameSampler
-import statistics
-
-from .camera import CameraMotion
-from .nearest import NearestLineDetector
-from .quick import QuickEventDetector
 from .ball import BallState, BallTracker, pitch_mask, plausible_ball
-from .commentary import Commentator
+from .camera import CameraMotion
 from .config import FootballConfig
 from .detector import Detector
-from .events import Event, PlayerPos, PossessionDetector
+from .events import Event, PlayerPos
 from .geometry import GroundMapper
+from .nearest import NearestLineDetector
 from .overlay import VideoWriter, draw_frame
 from .teams import TeamClassifier
 from .types import Detection
@@ -43,22 +40,17 @@ class FrameResult:
 
 
 class FootballAnalyzer:
-    """detections -> teams -> ground positions -> ball -> possession events."""
+    """detections -> teams -> ground positions -> ball path -> shortest-line labels."""
 
     def __init__(self, cfg: FootballConfig | None = None, mapper: GroundMapper | None = None,
                  teams: TeamClassifier | None = None) -> None:
         self.cfg = cfg or FootballConfig()
         self.mapper = mapper or GroundMapper(player_height_m=self.cfg.player_height_m)
         self.teams = teams or TeamClassifier(warmup=self.cfg.team_warmup_samples)
-        self.ball = BallTracker(max_gap_s=self.cfg.ball_max_gap_s)
-        if self.cfg.rules == "nearest":
-            self.possession = NearestLineDetector(self.cfg.nearest)
-        elif self.cfg.rules in ("quick", "llm"):  # llm: events come from LLMEventDetector; quick shows the holder
-            self.possession = QuickEventDetector(self.cfg.quick)
-        elif self.cfg.rules == "possession":
-            self.possession = PossessionDetector(self.cfg.thresholds)
-        else:
-            raise ValueError(f"unknown rules {self.cfg.rules!r}")
+        c = self.cfg
+        self.ball = BallTracker(max_gap_s=c.ball_max_gap_s, coast_s=c.ball_coast_s, gate_m=c.ball_gate_m,
+                                gate_grow_mps=c.ball_gate_grow_mps)
+        self.possession = NearestLineDetector(c.nearest)
         self.camera = CameraMotion() if self.cfg.compensate_camera else None
         self.timings: dict[str, float] = {}
         self.ball_candidates = (0, 0)
@@ -87,8 +79,6 @@ class FootballAnalyzer:
             if team is not None and d.track_id is not None
         ]
         events = self.possession.update(frame.timestamp, positions, ball) if self.mapper.ready else []
-        if self.cfg.rules == "llm":
-            events = []
         holder = self.possession.holder_id
         t4 = clock()
         # Milliseconds per stage of the last frame, for the performance panel.
@@ -99,10 +89,10 @@ class FootballAnalyzer:
 
 
 def feed_back(detector, r: FrameResult) -> None:
-    """Tell a detector that supports it where the ball was confirmed (steers its ball window)."""
+    """Tell the detector where the ball's path goes (steers its zoom window); None = lost."""
     hint = getattr(detector, "hint_ball", None)
     if hint is not None:
-        hint(r.ball.pixel if r.ball is not None and r.ball.observed else None)
+        hint(r.ball.path if r.ball is not None else None)
 
 
 @dataclass
@@ -110,7 +100,6 @@ class FootballReport:
     frames_sampled: int
     frames_dropped: int
     events: list[Event]
-    commentary: list[tuple[float, str]] = field(default_factory=list)
     wall_time_s: float = 0.0
 
     def to_dict(self) -> dict:
@@ -119,7 +108,6 @@ class FootballReport:
             "frames_dropped": self.frames_dropped,
             "wall_time_s": round(self.wall_time_s, 3),
             "events": [e.to_dict() for e in self.events],
-            "commentary": [{"t": round(t, 3), "text": x} for t, x in self.commentary],
         }
 
 
@@ -129,7 +117,6 @@ async def run_football(
     cfg: FootballConfig | None = None,
     analyzer: FootballAnalyzer | None = None,
     writer: VideoWriter | None = None,
-    commentator: Commentator | None = None,
     on_event: Callable[[Event], Awaitable[None] | None] | None = None,
 ) -> FootballReport:
     """sampler -> drop-oldest queue -> detector/tracker -> analyzer -> events (+ overlay video)."""
@@ -138,15 +125,7 @@ async def run_football(
     queue: DropOldestQueue[Frame] = DropOldestQueue(cfg.queue_size)
     producer = asyncio.create_task(FrameSampler(source, cfg.sampler).produce(queue))
     labels: list[tuple[str, float]] = []  # (text, visible until)
-    comments: list[tuple[float, str]] = []
-    pending: set[asyncio.Task] = set()
     t0 = time.monotonic()
-
-    async def add_comment(ev: Event) -> None:
-        text = await commentator.comment(ev, analyzer.possession.events)
-        if text:
-            comments.append((ev.t, text))
-            labels.append((text, ev.t + cfg.event_display_s))
 
     try:
         while True:
@@ -164,10 +143,6 @@ async def run_football(
                     res = on_event(ev)
                     if asyncio.iscoroutine(res):
                         await res
-                if commentator is not None:
-                    task = asyncio.create_task(add_comment(ev))
-                    pending.add(task)
-                    task.add_done_callback(pending.discard)
             if writer is not None:
                 labels[:] = [(x, until) for x, until in labels if until >= frame.timestamp]
                 img: Image.Image = draw_frame(
@@ -176,12 +151,10 @@ async def run_football(
                 )
                 await asyncio.to_thread(writer.write, img)
         await producer
-        if pending:
-            await asyncio.gather(*pending)
     finally:
         if not producer.done():
             producer.cancel()
         if writer is not None:
             writer.close()
     return FootballReport(queue.put_count, queue.dropped, list(analyzer.possession.events),
-                          sorted(comments), time.monotonic() - t0)
+                          time.monotonic() - t0)

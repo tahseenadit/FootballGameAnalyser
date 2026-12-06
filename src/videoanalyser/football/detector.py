@@ -1,23 +1,30 @@
-"""Pluggable object detector + tracker.
+"""yolo11n: players on the whole frame, the ball in a 2x zoom window on its path.
 
-``UltralyticsDetector`` runs a YOLO model with ByteTrack (``model.track``) so
-players keep the same ``track_id`` across frames. Works with:
+In broadcast footage the ball is ~5-8 px wide at 1280 px, too small for yolo11n:
+on test frames it scored 0.17 or was not found at all, while ball-like things
+(stadium objects, ad boards) scored about as high. Enlarging a small window around
+where the ball should be by 2x lifts the real ball to ~0.5. Brightening or
+sharpening the frame did not help.
 
-* COCO weights (e.g. ``yolo11m.pt``): ``person`` -> player, ``sports ball`` -> ball.
-  Referees then come out as players and are filtered by the team classifier
-  (their kit matches neither team).
-* Football-specific weights with classes like player / goalkeeper / referee /
-  ball, which are mapped by name automatically and are much better on the ball.
+Each frame, while the ball is being followed:
 
-Implement ``Detector.detect`` to plug in anything else.
+* the whole frame at 640 px -> players (tracked by ByteTrack, so ids stay stable);
+* a window of a quarter of the frame width (320 px of 1280), centred where the ball's
+  path predicts it, enlarged 2x to 640 px -> ball candidates.
+
+Both go to the model in one call. When the ball is lost (no path), the pitch is
+searched with the same 2x zoom: it is cut into windows-sized tiles (only tiles that are
+mostly pitch), and a few tiles are searched per frame alongside the players, so a
+full sweep takes a few frames and each frame costs about as much as one 1280 px pass.
+A whole-frame pass at 1280 px could not see the ball at all on a test frame.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 from typing import Protocol
 
+import cv2
 import numpy as np
 
 from ..frames import Frame
@@ -80,79 +87,48 @@ def _precision_kwargs(half: bool) -> dict:
     return {"half": half}
 
 
-RTDETR_BALL_CONF = 0.4
+def zoom_window(center: tuple[float, float], w: int, h: int, size: int) -> tuple[int, int, int, int]:
+    """Square window of ``size`` px centred on ``center``, kept inside the frame."""
+    size = max(1, min(size, w, h))
+    x0 = int(round(min(max(center[0] - size / 2, 0), w - size)))
+    y0 = int(round(min(max(center[1] - size / 2, 0), h - size)))
+    return x0, y0, x0 + size, y0 + size
 
 
-class UltralyticsDetector:
-    """YOLO detection + ByteTrack for people; the ball bypasses the tracker.
+class ZoomDetector:
+    """yolo11n + ByteTrack for players; the ball in a zoom window on its predicted path.
 
-    The ball is tiny in broadcast footage (often < 10 px) and usually detected
-    with low confidence (0.1-0.5). ByteTrack only keeps confident, persistent
-    boxes, so tracking everything would silently drop the ball. Players and
-    referees therefore go through ByteTrack, while ball detections above
-    ``ball_conf`` are passed straight to ``BallTracker``, which adds its own
-    plausibility checks and temporal continuity.
-
-    Search modes (``search``):
-
-    * ``"window"`` (default): zoom on the ball. While the ball is being
-      followed, players *and* ball are detected only in a ``focus_size``
-      (640 px) window of the full-resolution frame centred on where the ball
-      is expected (last position + its motion). One small pass per frame, with
-      full detail on the ball and the players around it, which is all the
-      pass / dribble / interception rules need. A full-frame search at
-      ``imgsz`` runs when the ball is lost for ``reacquire_after`` frames and
-      every ``full_every`` frames, so the window cannot lock onto a false ball.
-    * ``"focus"``: players on the whole frame at ``people_imgsz`` (640) plus
-      the ball in the window. Shows every player, costs two passes.
-    * ``"full"``: whole frame at ``imgsz`` every frame (slowest).
-
-    Call ``hint_ball`` with the confirmed ball position after each frame to
-    steer the window; ``last_window`` is the region analysed in the last frame.
+    The ball bypasses ByteTrack (it is tiny and low-confidence, ByteTrack would drop it);
+    ``BallTracker`` follows it instead. Call ``hint_ball`` with the tracker's ``BallPath``
+    (or None when the ball is lost) after every frame.
     """
 
     def __init__(
         self,
-        weights: str = "yolo11m.pt",
+        weights: str = "yolo11n.pt",
         tracker: str = "bytetrack.yaml",
         player_conf: float = 0.25,
-        ball_conf: float | None = None,  # None: 0.05 for YOLO, 0.4 for RT-DETR
-        imgsz: int | None = None,  # None: 1280 for YOLO (the ball needs resolution), 640 for RT-DETR
+        ball_conf: float = 0.25,  # in the 2x window: real ball ~0.5, boots and socks mostly < 0.1
+        people_imgsz: int = 640,  # whole frame, for the players
+        zoom: float = 2.0,  # window enlargement; 3x enlarges the blur too and lets boots win
+        window_frac: float = 0.25,  # window side as a share of the frame width (320 of 1280)
+        tiles_per_frame: int = 4,  # zoomed pitch tiles searched per frame while the ball is lost
         device: str | None = None,  # None/"auto": CUDA, then Apple mps, then CPU
+        half: bool | None = None,  # FP16; None = on for CUDA only (on mps it shifts weak ball scores)
         warmup: bool = True,
-        search: str = "full",
-        half: bool | None = None,  # FP16; None = on for CUDA, off on Apple mps and CPU
-        people_imgsz: int = 640,
-        focus_size: int = 640,
-        reacquire_after: int = 3,
-        full_every: int = 20,
     ) -> None:
         try:
-            from ultralytics import RTDETR, YOLO
+            from ultralytics import YOLO
         except ImportError as e:  # pragma: no cover - optional dependency
             raise RuntimeError("Detector needs ultralytics: pip install 'videoanalyser[football]'") from e
-        if search not in ("window", "focus", "full"):
-            raise ValueError(f"unknown search mode {search!r}")
-        # RT-DETR (Baidu's real-time detection transformer) runs through the same ultralytics API:
-        # rtdetr-l.pt / rtdetr-x.pt, or an exported .onnx of it. Everything after detection is unchanged.
-        self.is_rtdetr = "rtdetr" in os.path.basename(str(weights)).lower()
-        self.model = RTDETR(weights) if self.is_rtdetr else YOLO(weights, task="detect")
-        # RT-DETR is sure about the real ball (~0.7) and unsure about ball-like things (<= 0.3), so it
-        # needs a higher floor than YOLO, whose real ball can score under 0.2. It is trained at 640.
-        if ball_conf is None:
-            ball_conf = RTDETR_BALL_CONF if self.is_rtdetr else 0.05
-        if imgsz is None:
-            imgsz = 640 if self.is_rtdetr else 1280
-        self.player_conf, self.ball_conf, self.imgsz = player_conf, ball_conf, imgsz
-        self.search, self.people_imgsz, self.focus_size = search, people_imgsz, focus_size
-        self.reacquire_after, self.full_every = reacquire_after, full_every
+        self.model = YOLO(weights, task="detect")
+        self.weights = weights
+        self.player_conf, self.ball_conf = player_conf, ball_conf
+        self.people_imgsz, self.zoom, self.window_frac = people_imgsz, zoom, window_frac
+        self.tiles_per_frame = tiles_per_frame
+        self._tile_cursor = 0
         self.device = resolve_device(device)
-        # FP16 by default on NVIDIA. On Apple mps it is opt-in for YOLO (--fp16): faster, but it changes
-        # the low-confidence ball detections the labels depend on. RT-DETR's ball scores are high, so
-        # it is quantized to FP16 on mps by default (--fp32 turns it off).
-        if half is None:
-            half = self.device != "cpu" and (self.device != "mps" or self.is_rtdetr)
-        self.half = bool(half)
+        self.half = (self.device not in ("cpu", "mps")) if half is None else bool(half)
         self._precision = _precision_kwargs(self.half)
         names = self.model.names
         self.class_map = {i: _NAME_MAP[n.lower()] for i, n in names.items() if n.lower() in _NAME_MAP}
@@ -160,14 +136,12 @@ class UltralyticsDetector:
         if not self.ball_classes:
             raise ValueError(f"model {weights!r} has no ball class: {names}")
         self._tracker = self._make_tracker(tracker)
-        self._hint: tuple[float, float] | None = None
-        self._vel = (0.0, 0.0)
-        self._lost = reacquire_after  # start with a full search
-        self._since_full = 0
-        self.last_window: tuple[int, int, int, int] | None = None  # region analysed in the last frame
-        self.stats = {"window": 0, "focus": 0, "full": 0}
-        log.info("detector %s on device %s, search=%s (window %d px, full search %d px)",
-                 weights, self.device, search, focus_size, imgsz)
+        self._path = None  # BallPath from the tracker, None = lost
+        self.last_window: tuple[int, int, int, int] | None = None  # ball window of the last frame
+        self.last_mode = "search"
+        self.stats = {"zoom": 0, "search": 0}
+        log.info("detector %s on %s: players at %d px, ball in a %gx zoom window", weights, self.device,
+                 people_imgsz, zoom)
         if warmup:  # surface setup problems now, not on every frame
             self.model.predict(np.zeros((64, 64, 3), np.uint8), imgsz=64, device=self.device, verbose=False)
 
@@ -182,109 +156,83 @@ class UltralyticsDetector:
 
     def describe(self) -> dict:
         """How players and the ball are found right now (performance panel)."""
-        mode = {"full": f"whole frame at {self.imgsz} px every frame",
-                "window": f"{self.focus_size} px zoom window following the ball, full {self.imgsz} px search when lost",
-                "focus": f"whole frame at {self.people_imgsz} px + {self.focus_size} px ball window"}[self.search]
-        arch = "RT-DETR" if self.is_rtdetr else "YOLO"
-        return {"detector": f"{arch} {getattr(self.model, 'ckpt_path', None) or ''}".strip(),
+        win = round(self.people_imgsz / self.zoom)
+        return {"detector": f"YOLO {self.weights}",
                 "device": self.device + (" (FP16)" if self.half else ""),
-                "search": mode,
-                "players": f"{arch} person boxes (conf >= {self.player_conf}) + ByteTrack ids",
-                "ball_detect": f"{arch} sports ball (conf >= {self.ball_conf}), not tracked by ByteTrack",
-                "last_pass": "full" if self.last_window and self.last_window[:2] == (0, 0) else "window"}
+                "search": f"players: whole frame at {self.people_imgsz} px; ball: {win} px window on its path, "
+                          f"enlarged {self.zoom:g}x; when lost, {self.tiles_per_frame} zoomed pitch tiles per frame",
+                "players": f"YOLO person boxes (conf >= {self.player_conf}) + ByteTrack ids",
+                "ball_detect": f"YOLO sports ball (conf >= {self.ball_conf} in the zoomed window), not tracked by ByteTrack",
+                "last_pass": self.last_mode}
 
-    def hint_ball(self, xy: tuple[float, float] | None) -> None:
-        """Confirmed ball position (frame pixels) after the last frame, or None if not seen."""
-        if xy is None:
-            self._lost += 1
-            return
-        if self._hint is not None and self._lost == 0:
-            a = 0.5
-            self._vel = (a * (xy[0] - self._hint[0]) + (1 - a) * self._vel[0],
-                         a * (xy[1] - self._hint[1]) + (1 - a) * self._vel[1])
-        else:
-            self._vel = (0.0, 0.0)
-        self._hint, self._lost = (float(xy[0]), float(xy[1])), 0
-
-    def _predict(self, img: np.ndarray, imgsz: int, conf: float, classes: list[int]):
-        return self.model.predict(img, conf=conf, imgsz=imgsz, classes=classes, device=self.device,
-                                  **self._precision, verbose=False)[0]
-
-    def _focus_window(self, w: int, h: int) -> tuple[int, int, int, int]:
-        """Window centred where the ball should be next: last position plus its per-frame motion."""
-        size = min(self.focus_size, w, h)
-        cx = self._hint[0] + self._vel[0]
-        cy = self._hint[1] + self._vel[1]
-        x0 = int(min(max(cx - size / 2, 0), w - size))
-        y0 = int(min(max(cy - size / 2, 0), h - size))
-        return x0, y0, x0 + size, y0 + size
+    def hint_ball(self, path) -> None:
+        """The ball tracker's path after the last frame (``BallPath``), or None when the ball is lost."""
+        self._path = path
 
     def detect(self, frame: Frame) -> list[Detection]:
         bgr = np.ascontiguousarray(np.asarray(frame.image.convert("RGB"))[:, :, ::-1])
         h, w = bgr.shape[:2]
-        low = min(self.ball_conf, 0.1)  # 0.1: ByteTrack's low-score association uses weak boxes too
-        following = (self.search != "full" and self._hint is not None and self._lost < self.reacquire_after
-                     and max(w, h) > self.focus_size)
-        if self.search == "window" and following and self._since_full < self.full_every:
-            return self._detect_window(bgr, w, h, low)
-        if self.search == "focus" and following:
-            return self._detect_focus(bgr, w, h, low)
-        self.stats["full"] += 1
-        self._since_full = 0
-        self.last_window = (0, 0, w, h)
-        res = self._predict(bgr, self.imgsz, low, list(self.class_map))
-        return self._split(res, bgr, (0, 0))
-
-    def _detect_window(self, bgr, w, h, low) -> list[Detection]:
-        """Zoom: players and ball are both detected in a full-resolution window that follows the ball."""
-        self.stats["window"] += 1
-        self._since_full += 1
-        x0, y0, x1, y1 = self.last_window = self._focus_window(w, h)
-        res = self._predict(np.ascontiguousarray(bgr[y0:y1, x0:x1]), x1 - x0, low, list(self.class_map))
-        return self._split(res, bgr, (x0, y0))
-
-    def _detect_focus(self, bgr, w, h, low) -> list[Detection]:
-        """Players on the whole frame at people_imgsz + ball in a full-resolution window."""
-        self.stats["focus"] += 1
-        x0, y0, x1, y1 = self.last_window = self._focus_window(w, h)
-        window = np.ascontiguousarray(bgr[y0:y1, x0:x1])
-        if self.device != "cpu" and x1 - x0 == self.people_imgsz:
-            # GPU / Apple: one batched call for both images is cheaper than two calls.
-            res, crop = self.model.predict([bgr, window], conf=low, imgsz=self.people_imgsz,
-                                           classes=list(self.class_map), device=self.device,
-                                           **self._precision, verbose=False)
+        side = max(8, round(w * self.window_frac))
+        out = round(side * self.zoom)
+        if self._path is None:  # lost: sweep the pitch with zoomed tiles
+            self.stats["search"] += 1
+            self.last_mode, self.last_window = "search", None
+            windows = self._next_tiles(frame, w, h, side)
         else:
-            res = self._predict(bgr, self.people_imgsz, low, list(self.class_map))
-            crop = self._predict(window, x1 - x0, self.ball_conf, self.ball_classes)
-        out = self._split(res, bgr, (0, 0))
-        return out + [d for d in self._split(crop, None, (x0, y0)) if d.cls == "ball"]
+            self.stats["zoom"] += 1
+            self.last_mode = "zoom"
+            windows = [zoom_window(self._path.at(frame.timestamp), w, h, side)]
+            self.last_window = windows[0]
+        crops = [cv2.resize(np.ascontiguousarray(bgr[y0:y1, x0:x1]), (out, out), interpolation=cv2.INTER_CUBIC)
+                 for x0, y0, x1, y1 in windows]
+        low = 0.1  # ByteTrack's low-score association uses weak person boxes too
+        if out == self.people_imgsz:  # one call for the frame and all windows
+            results = self._predict([bgr, *crops], self.people_imgsz, low, list(self.class_map))
+            people, balls = results[0], results[1:]
+        else:
+            people = self._predict([bgr], self.people_imgsz, low, list(self.class_map))[0]
+            balls = [self._predict([c], out, self.ball_conf, self.ball_classes)[0] for c in crops]
+        dets = [d for d in self._split(people, bgr, (0, 0), 1.0) if d.cls != "ball"]
+        for res, (x0, y0, x1, y1) in zip(balls, windows):
+            dets += [d for d in self._split(res, None, (x0, y0), (x1 - x0) / out) if d.cls == "ball"]
+        return dets
 
-    def detect_batch(self, frames: list[Frame]) -> list[list[Detection]]:
-        """Several frames in one GPU call (whole-frame search). A GPU finishes a batch of 2-4
-        frames faster than the same frames one by one, so a bigger model can keep the frame rate.
-        Tracking still runs frame by frame, in order."""
-        if self.search != "full" or len(frames) == 1:
-            return [self.detect(f) for f in frames]
-        bgrs = [np.ascontiguousarray(np.asarray(f.image.convert("RGB"))[:, :, ::-1]) for f in frames]
-        low = min(self.ball_conf, 0.1)
-        results = self.model.predict(bgrs, conf=low, imgsz=self.imgsz, classes=list(self.class_map),
-                                     device=self.device, **self._precision, verbose=False)
-        self.stats["full"] += len(frames)
-        h, w = bgrs[-1].shape[:2]
-        self.last_window = (0, 0, w, h)
-        return [self._split(res, bgr, (0, 0)) for res, bgr in zip(results, bgrs)]
+    def _next_tiles(self, frame: Frame, w: int, h: int, side: int) -> list[tuple[int, int, int, int]]:
+        """The next few window-sized tiles of the pitch (tiles that are mostly crowd are skipped)."""
+        from .ball import pitch_mask
 
-    def _split(self, res, bgr: np.ndarray | None, offset: tuple[int, int]) -> list[Detection]:
-        """Boxes of one prediction shifted by ``offset`` into frame coordinates.
+        xs = np.linspace(0, max(w - side, 0), max(1, int(np.ceil(w / side)))).round().astype(int)
+        ys = np.linspace(0, max(h - side, 0), max(1, int(np.ceil(h / side)))).round().astype(int)
+        tiles = [(int(x), int(y), int(x) + min(side, w), int(y) + min(side, h)) for y in ys for x in xs]
+        pitch = pitch_mask(frame.image)
+        if pitch is not None:
+            mask, scale = pitch
+            def share(t):
+                x0, y0, x1, y1 = (int(v * scale) for v in t)
+                region = mask[y0:max(y1, y0 + 1), x0:max(x1, x0 + 1)]
+                return float(region.mean()) if region.size else 0.0
+            tiles = [t for t in tiles if share(t) >= 0.2] or tiles
+        n = min(self.tiles_per_frame, len(tiles))
+        start = self._tile_cursor % len(tiles)
+        self._tile_cursor = start + n
+        return [tiles[(start + i) % len(tiles)] for i in range(n)]
+
+    def _predict(self, imgs: list[np.ndarray], imgsz: int, conf: float, classes: list[int]):
+        return self.model.predict(imgs if len(imgs) > 1 else imgs[0], conf=conf, imgsz=imgsz, classes=classes,
+                                  device=self.device, **self._precision, verbose=False)
+
+    def _split(self, res, bgr: np.ndarray | None, offset: tuple[int, int], scale: float) -> list[Detection]:
+        """Boxes of one prediction in frame coordinates (``* scale + offset``).
 
         Balls are passed through. People go through ByteTrack when ``bgr`` (the
-        full frame) is given, so track IDs stay consistent while the window moves.
+        full frame) is given.
         """
         from ultralytics.engine.results import Boxes
 
         ox, oy = offset
         data = (res.boxes.data.cpu().numpy().astype(np.float32).copy()
                 if res.boxes is not None else np.zeros((0, 6), np.float32))
+        data[:, :4] *= scale
         data[:, [0, 2]] += ox
         data[:, [1, 3]] += oy
         kinds = [self.class_map.get(int(c)) for c in data[:, 5]]
@@ -303,127 +251,3 @@ class UltralyticsDetector:
             box = (float(x1), float(y1), float(x2), float(y2))  # plain floats: numpy types break JSON
             out.append(Detection(self.class_map[int(cls)], box, float(score), int(tid)))
         return out
-
-
-_RFDETR_SIZES = ("nano", "small", "medium", "base", "large")
-
-
-class RFDETRDetector:
-    """RF-DETR (Roboflow's real-time detection transformer) instead of YOLO.
-
-    More accurate than YOLO on small objects such as a distant ball, at more cost
-    per frame; the page's delayed view gives it that time. The whole frame is
-    analysed every frame (no zoom window). Players are tracked with the same
-    ByteTrack as the YOLO detector; balls bypass the tracker.
-
-    COCO-pretrained weights find "person" and "sports ball". Fine-tuned football
-    checkpoints (classes such as player, goalkeeper, referee, ball) also work:
-    pass ``weights``. ``pip install 'videoanalyser[rfdetr]'``; the weights are
-    downloaded from Roboflow on first use.
-    """
-
-    def __init__(
-        self,
-        size: str = "medium",
-        weights: str | None = None,
-        tracker: str = "bytetrack.yaml",
-        player_conf: float = 0.25,
-        ball_conf: float = 0.05,
-        resolution: int | None = None,  # model input size; None = the model's default
-        device: str | None = None,
-        model=None,  # an already built model (tests)
-    ) -> None:
-        if size not in _RFDETR_SIZES:
-            raise ValueError(f"unknown RF-DETR size {size!r}, use one of {_RFDETR_SIZES}")
-        self.device = resolve_device(device)
-        if model is None:
-            try:
-                import rfdetr
-            except ImportError as e:  # pragma: no cover - optional dependency
-                raise RuntimeError("RF-DETR needs: pip install 'videoanalyser[rfdetr]'") from e
-            kwargs = {"device": "cuda" if self.device.isdigit() else self.device}
-            if resolution:
-                kwargs["resolution"] = resolution
-            if weights:
-                kwargs["pretrain_weights"] = weights
-            model = getattr(rfdetr, f"RFDETR{size.capitalize()}")(**kwargs)
-            if self.device not in ("cpu", "mps"):
-                try:
-                    model.optimize_for_inference()  # ~2x faster on NVIDIA GPUs
-                except Exception as e:  # noqa: BLE001 - optional speed-up only
-                    log.info("RF-DETR optimize_for_inference skipped: %r", e)
-        self.model = model
-        self.player_conf, self.ball_conf = player_conf, ball_conf
-        self.class_map = self._class_map(model)
-        if "ball" not in self.class_map.values():
-            raise ValueError("RF-DETR model has no ball class")
-        self._tracker = UltralyticsDetector._make_tracker(tracker)
-        self.last_window: tuple[int, int, int, int] | None = None
-        log.info("detector RF-DETR %s on device %s (whole frame every frame)", weights or size, self.device)
-
-    @staticmethod
-    def _class_map(model) -> dict[int, str]:
-        """class id in predictions -> our class name."""
-        names = list(getattr(model, "class_names", None) or [])
-        try:
-            from rfdetr.assets.coco_classes import COCO_CLASSES
-        except ImportError:  # pragma: no cover
-            COCO_CLASSES = {}
-        coco = list(COCO_CLASSES.values())
-        if not names or names == coco:  # COCO-pretrained: predictions carry COCO category ids (person=1, ball=37)
-            table = COCO_CLASSES.items() if COCO_CLASSES else enumerate(names)
-        else:  # fine-tuned checkpoint: 0-indexed class names
-            table = enumerate(names)
-        return {int(i): _NAME_MAP[n.lower()] for i, n in table if n.lower() in _NAME_MAP}
-
-    def hint_ball(self, xy) -> None:  # the whole frame is searched every frame: nothing to steer
-        pass
-
-    def describe(self) -> dict:
-        return {"detector": "RF-DETR", "device": self.device, "search": "whole frame every frame",
-                "players": f"RF-DETR person boxes (conf >= {self.player_conf}) + ByteTrack ids",
-                "ball_detect": f"RF-DETR sports ball (conf >= {self.ball_conf})", "last_pass": "full"}
-
-    def detect(self, frame: Frame) -> list[Detection]:
-        from ultralytics.engine.results import Boxes
-
-        rgb = frame.image.convert("RGB")
-        bgr = np.ascontiguousarray(np.asarray(rgb)[:, :, ::-1])
-        h, w = bgr.shape[:2]
-        self.last_window = (0, 0, w, h)
-        low = min(self.ball_conf, 0.1)
-        det = self.model.predict(rgb, threshold=low)
-        xyxy = np.asarray(det.xyxy, np.float32).reshape(-1, 4)
-        conf = np.asarray(det.confidence, np.float32).reshape(-1)
-        cls = np.asarray(det.class_id).reshape(-1)
-        out: list[Detection] = []
-        people = []
-        for box, c, k in zip(xyxy, conf, cls):
-            kind = self.class_map.get(int(k))
-            if kind == "ball" and c >= self.ball_conf:
-                out.append(Detection("ball", tuple(float(v) for v in box), float(c), None))
-            elif kind is not None and kind != "ball" and c >= 0.1:
-                people.append([*box, c, int(k)])
-        data = np.array(people, np.float32) if people else np.zeros((0, 6), np.float32)
-        for row in self._tracker.update(Boxes(data, (h, w)), bgr):  # x1, y1, x2, y2, track_id, score, cls, idx
-            x1, y1, x2, y2, tid, score, c = row[:7]
-            if score < self.player_conf * 0.5:
-                continue
-            out.append(Detection(self.class_map[int(c)], (float(x1), float(y1), float(x2), float(y2)),
-                                 float(score), int(tid)))
-        return out
-
-
-def make_detector(kind: str = "yolo", weights: str | None = None, *, imgsz: int | None = None,
-                  ball_conf: float | None = None,
-                  device: str | None = None, search: str = "full", rfdetr_size: str = "medium",
-                  rfdetr_resolution: int | None = None, default_yolo: str = "yolo11n.pt", half: bool | None = None):
-    """``kind`` "yolo" (UltralyticsDetector), "rtdetr" (UltralyticsDetector with rtdetr-l.pt) or "rfdetr"."""
-    if kind == "rfdetr":
-        return RFDETRDetector(rfdetr_size, weights, ball_conf=0.05 if ball_conf is None else ball_conf, device=device, resolution=rfdetr_resolution)
-    if kind == "rtdetr":
-        kind, default_yolo = "yolo", "rtdetr-l.pt"
-    if kind == "yolo":
-        return UltralyticsDetector(weights or default_yolo, imgsz=imgsz, ball_conf=ball_conf, device=device,
-                                   search=search, half=half)
-    raise ValueError(f"unknown detector {kind!r}")

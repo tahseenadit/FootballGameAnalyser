@@ -90,88 +90,94 @@ def plausible_ball(
     return grass_ratio(image, det) >= min_grass
 
 
+def _coast(dt: float, tau: float) -> float:
+    """Distance factor of a ball that keeps its velocity but slows down with time constant tau."""
+    return tau * (1.0 - math.exp(-max(dt, 0.0) / tau)) if tau > 0 else max(dt, 0.0)
+
+
+@dataclass(frozen=True)
+class BallPath:
+    """Where the ball was last seen and how it was moving (frame pixels, pixels per second)."""
+
+    t: float
+    pixel: tuple[float, float]
+    vel: tuple[float, float]
+    coast_s: float
+
+    def at(self, t: float) -> tuple[float, float]:
+        k = _coast(t - self.t, self.coast_s)
+        return self.pixel[0] + self.vel[0] * k, self.pixel[1] + self.vel[1] * k
+
+
 @dataclass
 class BallState:
     t: float
     pixel: tuple[float, float]
     ground: tuple[float, float]
     speed_mps: float
-    observed: bool  # False = position held/extrapolated across a short gap
+    observed: bool  # False = stand-in moved along the ball's path across a short gap
+    path: BallPath | None = None  # last sighting + velocity: where to look next
 
 
 class BallTracker:
-    def __init__(self, max_gap_s: float = 1.0, max_speed_mps: float = 40.0, speed_smoothing: float = 0.5,
-                 confirm_frames: int = 1):
-        # >1: a ball found from scratch must be seen this many frames in a row (fewer false balls,
-        # but labels start later after every loss). Default 1: the pitch mask already removes
-        # stadium objects, and instant labels matter more.
-        self.confirm_frames = confirm_frames
-        self._pending: list[tuple[float, tuple[float, float]]] = []  # (t, ground) of an unconfirmed new ball
-        self.max_gap_s = max_gap_s
-        self.max_speed_mps = max_speed_mps  # faster jumps are treated as false detections
-        self.speed_smoothing = speed_smoothing
+    """Follows one ball along its path.
+
+    * Seen: the candidate closest to where the path predicts, within a gate of ``gate_m``
+      that grows by ``gate_grow_mps`` per second since the last sighting. A far-away
+      ball-like thing cannot take over while the real ball is being followed.
+    * Not seen: a stand-in keeps moving in the ball's last direction, slowing down
+      (``coast_s``), for up to ``max_gap_s``. Then the ball is lost and the most confident
+      candidate anywhere starts a new path.
+    """
+
+    def __init__(self, max_gap_s: float = 1.0, coast_s: float = 0.5, gate_m: float = 2.0,
+                 gate_grow_mps: float = 25.0, smoothing: float = 0.5):
+        self.max_gap_s, self.coast_s = max_gap_s, coast_s
+        self.gate_m, self.gate_grow_mps = gate_m, gate_grow_mps
+        self.smoothing = smoothing
         self.last: BallState | None = None
-        self._last_obs_t: float | None = None
-        self._vel = (0.0, 0.0)
+        self._obs: BallState | None = None  # last real sighting
+        self._vel_px = (0.0, 0.0)
+        self._vel_g = (0.0, 0.0)
+
+    @property
+    def path(self) -> BallPath | None:
+        if self._obs is None:
+            return None
+        return BallPath(self._obs.t, self._obs.pixel, self._vel_px, self.coast_s)
 
     def update(self, t: float, detections: list[Detection], mapper: GroundMapper) -> BallState | None:
         balls = [d for d in detections if d.cls == "ball"]
-        best = self._choose(t, balls, mapper)
-        if best is not None:
-            px = best.center
-            g = mapper.to_ground(px)
-            speed = 0.0
-            if self.last is not None and t > self.last.t:
-                dt = t - self.last.t
-                vx, vy = (g[0] - self.last.ground[0]) / dt, (g[1] - self.last.ground[1]) / dt
-                a = self.speed_smoothing
-                self._vel = (a * vx + (1 - a) * self._vel[0], a * vy + (1 - a) * self._vel[1])
-                speed = math.hypot(*self._vel)
-            self.last = BallState(t, px, g, speed, True)
-            self._last_obs_t = t
-            return self.last
-        # Not seen: keep last position for short gaps (occlusion, motion blur).
-        if self.last is not None and self._last_obs_t is not None and t - self._last_obs_t <= self.max_gap_s:
-            self.last = BallState(t, self.last.pixel, self.last.ground, self.last.speed_mps, False)
-            return self.last
-        self.last = None
-        self._vel = (0.0, 0.0)
-        return None
-
-    def _choose(self, t: float, balls: list[Detection], mapper: GroundMapper) -> Detection | None:
-        if not balls:
-            self._pending = []
-            return None
-        if self.last is None:
-            return self._acquire(t, balls, mapper)
-
-        def plausible(d: Detection) -> bool:
-            g = mapper.to_ground(d.center)
-            dist = math.dist(g, self.last.ground)
-            return dist <= self.max_speed_mps * max(t - self.last.t, 1e-3) + 1.0
-
-        candidates = [d for d in balls if plausible(d)]
-        if not candidates:
-            return None
-        return min(candidates, key=lambda d: math.dist(mapper.to_ground(d.center), self.last.ground))
-
-    def _acquire(self, t: float, balls: list[Detection], mapper: GroundMapper) -> Detection | None:
-        """No ball yet: a one-frame blip (a head, a sock, something in the crowd) must not
-        become the ball. Accept a candidate only once it is seen in ``confirm_frames``
-        frames in a row at positions a ball could move between."""
-        if self.confirm_frames <= 1:
-            return max(balls, key=lambda d: d.conf)
-        if self._pending:
-            pt, pg = self._pending[-1]
-            reach = self.max_speed_mps * max(t - pt, 1e-3) + 1.0
-            near = [d for d in balls if math.dist(mapper.to_ground(d.center), pg) <= reach]
-            if near:
-                d = min(near, key=lambda d: math.dist(mapper.to_ground(d.center), pg))
-                self._pending.append((t, mapper.to_ground(d.center)))
-                if len(self._pending) >= self.confirm_frames:
-                    self._pending = []
-                    return d
+        path = self.path
+        if path is not None and t - path.t > self.max_gap_s:
+            self._reset()
+            path = None
+        if path is None:
+            best = max(balls, key=lambda d: d.conf) if balls else None
+        else:
+            want = mapper.to_ground(path.at(t))
+            reach = self.gate_m + self.gate_grow_mps * max(t - path.t, 0.0)
+            near = [(math.dist(mapper.to_ground(d.center), want), d) for d in balls]
+            near = [x for x in near if x[0] <= reach]
+            best = min(near, key=lambda x: x[0])[1] if near else None
+        if best is None:
+            if path is None:
+                self.last = None
                 return None
-        d = max(balls, key=lambda d: d.conf)
-        self._pending = [(t, mapper.to_ground(d.center))]
-        return None
+            px = path.at(t)
+            self.last = BallState(t, px, mapper.to_ground(px), math.hypot(*self._vel_g), False, path)
+            return self.last
+        px, g = best.center, mapper.to_ground(best.center)
+        if self._obs is not None and t > self._obs.t:
+            dt, a = t - self._obs.t, self.smoothing
+            vp = ((px[0] - self._obs.pixel[0]) / dt, (px[1] - self._obs.pixel[1]) / dt)
+            vg = ((g[0] - self._obs.ground[0]) / dt, (g[1] - self._obs.ground[1]) / dt)
+            self._vel_px = (a * vp[0] + (1 - a) * self._vel_px[0], a * vp[1] + (1 - a) * self._vel_px[1])
+            self._vel_g = (a * vg[0] + (1 - a) * self._vel_g[0], a * vg[1] + (1 - a) * self._vel_g[1])
+        self._obs = BallState(t, px, g, math.hypot(*self._vel_g), True)
+        self.last = BallState(t, px, g, self._obs.speed_mps, True, self.path)
+        return self.last
+
+    def _reset(self) -> None:
+        self._obs, self.last = None, None
+        self._vel_px, self._vel_g = (0.0, 0.0), (0.0, 0.0)

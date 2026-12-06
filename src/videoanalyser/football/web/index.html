@@ -56,7 +56,7 @@
   <label>Width <input id="width" type="number" min="320" max="1920" step="16" value="1280"></label>
   <label>JPEG <input id="quality" type="number" min="0.3" max="0.95" step="0.05" value="0.85"></label>
   <label title="Show the video this many seconds late, with labels in sync. 0 = live, labels may lag.">Delay s <input id="delay" type="number" min="0" max="30" step="1" value="6"></label>
-  <label title="Show the detector's zoom window (only with --search window or focus)"><input id="zoom" type="checkbox" style="width:auto"> Zoom</label>
+  <label title="Show the 2x zoom window the ball is searched in (dashed) and an enlarged copy"><input id="zoom" type="checkbox" style="width:auto"> Zoom</label>
   <label title="Draw a line from every player to the ball; the shortest is thick"><input id="lines" type="checkbox" checked style="width:auto"> Lines</label>
   <span id="status">Not sharing</span>
 </header>
@@ -78,7 +78,6 @@
       <span>Analysis FPS</span><b id="sFps">–</b>
       <span>Teams</span><b id="sTeams">learning…</b>
       <span>Ball found</span><b id="sBall">–</b>
-      <span>LLM answer time</span><b id="sLlm">–</b>
     </div>
     <div id="error"></div>
     <details id="perf" open><summary>Performance</summary><div id="perfBody">Starts when sharing starts.</div></details>
@@ -113,7 +112,6 @@ class Stat {
 let pageStats = {};
 const pstat = (k) => (pageStats[k] ??= new Stat());
 let lastMetrics = null;
-let boxLabels = new Map();  // track id -> {kind, until}: event label drawn above that player's box
 let last = null, banner = null, procTimes = [], ballHits = [], errorCount = 0;
 // Delayed view: captured frames (t, blob) and analysis results by frame time.
 let frames = [], results = [], pendingEvents = [], shownFrame = null, shownBitmap = null, decoding = false;
@@ -144,7 +142,7 @@ async function start() {
   stream.getVideoTracks()[0].addEventListener("ended", stop);
   $("hint").style.display = "none";
   $("toggle").textContent = "Stop"; $("toggle").classList.add("stop");
-  frames = []; results = []; pendingEvents = []; shownFrame = null; last = null; banner = null; boxLabels = new Map(); pageStats = {}; lastMetrics = null;
+  frames = []; results = []; pendingEvents = []; shownFrame = null; last = null; banner = null; pageStats = {}; lastMetrics = null;
   // With a delay the server may build a backlog up to (most of) the delay.
   maxInFlight = S.delay > 0 ? Math.max(2, Math.round(S.delay * S.fps * 0.8)) : 2;
   rate = S.auto ? 10 : S.fps; lastSentT = -1;
@@ -218,12 +216,6 @@ function capture() {
 
 function onResult(r) {
   if (r.type === "metrics") { lastMetrics = r; renderPerf(); return; }
-  if (r.type === "events") { onLlmEvents(r); return; }
-  if (r.type === "error" && r.source === "llm") {  // detection keeps running; only events are missing
-    $("error").style.display = "block";
-    $("error").textContent = "The LLM did not answer (no events until it does):\n" + r.message;
-    return;
-  }
   if (r.type === "error") { showError(r); inFlight = Math.max(0, inFlight - 1); return; }
   inFlight = Math.max(0, inFlight - 1);
   // Frames the server dropped never get a reply; resync when drops increase.
@@ -248,26 +240,8 @@ function onResult(r) {
   }
 }
 
-// --rules llm: the LLM judges a batch of frames and its events arrive later, out of band.
-function onLlmEvents(r) {
-  if (!errorCount) $("error").style.display = "none";
-  $("sLlm").textContent = `${(r.llm_ms / 1000).toFixed(1)} s` +
-    (S.delay > 0 && nowS() - r.window[1] > S.delay ? " ⚠ add more delay" : "");
-  if (S.delay > 0) {
-    pendingEvents.push(...r.events);
-    pendingEvents.sort((a, b) => a.t - b.t);  // events the delayed video already passed show at once
-  } else {
-    for (const e of r.events) addEvent(e);
-  }
-}
-
 function addEvent(e) {
   banner = { e, until: performance.now() + LABEL_MS };
-  // Modes without per-frame labels (quick, possession, llm): label the player who made the play.
-  if (!last || last.label === undefined) {
-    const actor = e.kind === "interception" ? e.to_id : e.from_id;
-    boxLabels.set(actor, { kind: e.kind, until: performance.now() + LABEL_MS });
-  }
   const li = document.createElement("li");
   li.className = e.kind;
   li.innerHTML = `<time>${e.t.toFixed(1)}s</time>`;
@@ -336,12 +310,8 @@ function drawResult(r, s) {
     ctx.fillStyle = ctx.strokeStyle;
     ctx.fillText(`${p.team ?? "?"}${p.id !== null ? "#" + p.id : ""}`, x1, y1 - 4);
     const L0 = performance.now();
-    if (r.label !== undefined) {  // shortest-line rules: a label every frame for the player with the shortest line
-      if (r.label && p.id === r.label[0]) drawBoxLabel(r.label[1], (x1 + x2) / 2, y1 - 16 * s, s);
-    } else {
-      const lab = p.id !== null && boxLabels.get(p.id);
-      if (lab && performance.now() < lab.until) drawBoxLabel(lab.kind, (x1 + x2) / 2, y1 - 16 * s, s);
-    }
+    // a label every frame for the player with the shortest line
+    if (r.label && p.id === r.label[0]) drawBoxLabel(r.label[1], (x1 + x2) / 2, y1 - 16 * s, s);
     labelMs += performance.now() - L0;
   }
   const T2 = performance.now();
@@ -459,7 +429,7 @@ function drawZoom(r, s) {
   if (!r.window || !$("zoom").checked) return;
   const [x0, y0, x1, y1] = r.window.map((v) => v * s);
   const full = x1 - x0 >= view.width - 1 && y1 - y0 >= view.height - 1;
-  if (full) return;  // full-frame search this frame (ball lost / periodic check)
+  if (full) return;
   ctx.save();
   ctx.setLineDash([10, 6]); ctx.strokeStyle = "rgba(255,255,255,.7)"; ctx.lineWidth = 2;
   ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);

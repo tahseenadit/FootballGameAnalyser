@@ -139,30 +139,6 @@ def test_stat_tracks_last_avg_max():
     assert s.to_dict() == {"last": 20, "avg": 20.0, "max": 30}
 
 
-def test_waiting_frames_are_detected_in_batches_and_answered_in_order():
-    import time as _t
-
-    sizes = []
-
-    class SlowBatchDetector(SimDetector):
-        def detect(self, frame):
-            _t.sleep(0.05)
-            return super().detect(frame)
-
-        def detect_batch(self, frames):
-            sizes.append(len(frames))
-            _t.sleep(0.05)
-            return [SimDetector.detect(self, f) for f in frames]
-
-    app = create_app(SlowBatchDetector, FootballConfig(team_warmup_samples=40), metrics_interval_s=0, batch_size=4)
-    with TestClient(app).websocket_connect("/ws?delay=6&fps=10") as ws:
-        for i in range(12):
-            ws.send_bytes(message(i / FPS))
-        ts = [recv(ws)["t"] for _ in range(12)]
-    assert ts == sorted(ts) and len(ts) == 12
-    assert max(sizes) > 1 and max(sizes) <= 4
-
-
 def test_queue_get_upto_takes_what_is_waiting():
     import asyncio
 
@@ -175,32 +151,3 @@ def test_queue_get_upto_takes_what_is_waiting():
         return await q.get_upto(5)
 
     assert asyncio.run(go()) == [0, 1, 2]  # does not wait for 5
-
-
-def test_keyframe_mode_detects_every_third_frame_and_labels_every_frame():
-    """Delayed view: detector on frames 0, 3, 6 ...; the frames between are filled in and still
-    get a result, in order, with the same events as detecting every frame."""
-    calls = []
-
-    class Counting(SimDetector):
-        def detect(self, frame):
-            calls.append(frame.index)
-            return super().detect(frame)
-
-    app = create_app(Counting, FootballConfig(team_warmup_samples=40), keyframe_every=3)
-    n = 8 * FPS
-    events, results = [], []
-    with TestClient(app).websocket_connect("/ws?delay=12&fps=10") as ws:
-        for i in range(n):
-            ws.send_bytes(message(i / FPS))
-        expected = (n - 1) // 3 * 3 + 1  # frames after the last keyframe wait for the next one
-        while len(results) < expected:
-            r = recv(ws)
-            assert r["type"] == "result", r
-            results.append(r)
-            events += r["events"]
-    assert calls == list(range(0, n, 3))
-    assert [r["t"] for r in results] == [i / FPS for i in range(expected)]
-    assert all(len(r["players"]) == 9 for r in results[1:])
-    assert [(e["kind"], e["from_id"], e["to_id"]) for e in events] == [
-        ("dribble", 1, 1), ("pass", 1, 2), ("interception", 2, 5)]

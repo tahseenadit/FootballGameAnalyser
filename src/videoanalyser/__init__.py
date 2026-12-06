@@ -1,19 +1,8 @@
-"""VideoAnalyser: sampler -> bounded queue -> token-budget VLM scheduler -> temporal stage."""
+"""Live football analyser: share a match, see passes, dribbles and interceptions as they happen."""
 
-from .config import PipelineConfig, SamplerConfig, SchedulerConfig, TokenModel
-from .frames import Frame, FrameDescription
+from .config import SamplerConfig
 from .frame_queue import DropOldestQueue
-from .tokens import estimate_visual_tokens, max_frames_in_budget
+from .frames import Frame
 
-__all__ = [
-    "PipelineConfig",
-    "SamplerConfig",
-    "SchedulerConfig",
-    "TokenModel",
-    "Frame",
-    "FrameDescription",
-    "DropOldestQueue",
-    "estimate_visual_tokens",
-    "max_frames_in_budget",
-]
-__version__ = "0.1.0"
+__all__ = ["DropOldestQueue", "Frame", "SamplerConfig"]
+__version__ = "0.2.0"
