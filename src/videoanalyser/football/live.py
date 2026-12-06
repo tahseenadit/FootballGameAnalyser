@@ -307,14 +307,15 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="videoanalyser-live", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--detector", choices=["yolo", "rfdetr"], default="yolo",
-                   help="yolo (default, fastest) or rfdetr (RF-DETR: more accurate on small objects, slower; "
+    p.add_argument("--detector", choices=["yolo", "rtdetr", "rfdetr"], default="yolo",
+                   help="yolo (default, fastest), rtdetr (RT-DETR-L, transformer, FP16 on mps, slower) or rfdetr (RF-DETR: more accurate on small objects, slower; "
                         "pip install 'videoanalyser[rfdetr]')")
     p.add_argument("--weights", default=None, help="YOLO weights (default yolo11n.pt) or an RF-DETR checkpoint")
     p.add_argument("--rfdetr-size", choices=["nano", "small", "medium", "base", "large"], default="medium",
                    help="RF-DETR model size (with --detector rfdetr)")
     p.add_argument("--rfdetr-resolution", type=int, default=None, help="RF-DETR input size (default: the model's)")
-    p.add_argument("--imgsz", type=int, default=1280, help="detector input size; the ball needs >= 1280")
+    p.add_argument("--imgsz", type=int, default=None,
+                   help="detector input size (default 1280 for YOLO, the ball needs it; 640 for RT-DETR)")
     p.add_argument("--rules", choices=["nearest", "quick", "possession", "llm"], default="nearest",
                    help="nearest: shortest player-to-ball line per frame (default); quick: owner + motion rules; llm: an LLM decides from batches of positions")
     p.add_argument("--search", choices=["full", "window", "focus"], default="full",
@@ -324,13 +325,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--llm-window", type=float, default=2.5, help="seconds of positions per LLM call")
     p.add_argument("--llm-every", type=float, default=2.0, help="seconds between LLM calls")
     p.add_argument("--llm-fps", type=float, default=5.0, help="frames per second sent to the LLM")
-    p.add_argument("--ball-conf", type=float, default=0.05, help="min confidence for ball detections")
+    p.add_argument("--ball-conf", type=float, default=None,
+                   help="min confidence for ball detections (default 0.05 for YOLO, 0.4 for RT-DETR)")
     p.add_argument("--device", default="auto", help="auto (default), cpu, mps (Apple Silicon) or a CUDA id like 0")
     p.add_argument("--batch", type=int, default=1,
                    help="detect up to this many waiting frames in one GPU call (2-4 lets a bigger model keep the "
                         "frame rate; see videoanalyser-bench)")
-    p.add_argument("--fp16", action="store_true", help="FP16 on Apple mps too (faster; on by default for CUDA)")
-    p.add_argument("--fp32", action="store_true", help="turn off FP16 on CUDA")
+    p.add_argument("--fp16", action="store_true", help="FP16 on Apple mps for YOLO too (faster; on by default for CUDA and for RT-DETR)")
+    p.add_argument("--fp32", action="store_true", help="turn off FP16 (CUDA, or RT-DETR on mps)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     for f, v in vars(EventThresholds()).items():

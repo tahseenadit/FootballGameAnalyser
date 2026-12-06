@@ -18,8 +18,8 @@ from .overlay import VideoWriter, to_json, to_webvtt
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="videoanalyser-football", description=__doc__)
     p.add_argument("source", help="video file, camera index or stream URL")
-    p.add_argument("--detector", choices=["yolo", "rfdetr"], default="yolo",
-                   help="yolo (default, fastest) or rfdetr (RF-DETR: more accurate on small objects, slower; "
+    p.add_argument("--detector", choices=["yolo", "rtdetr", "rfdetr"], default="yolo",
+                   help="yolo (default, fastest), rtdetr (RT-DETR-L, transformer, FP16 on mps, slower) or rfdetr (RF-DETR: more accurate on small objects, slower; "
                         "pip install 'videoanalyser[rfdetr]')")
     p.add_argument("--weights", default=None, help="YOLO weights (default yolo11m.pt) or an RF-DETR checkpoint")
     p.add_argument("--rfdetr-size", choices=["nano", "small", "medium", "base", "large"], default="medium",
@@ -33,7 +33,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="nearest: shortest player-to-ball line per frame (default); quick: owner + motion rules")
     p.add_argument("--search", choices=["full", "window", "focus"], default="full",
                    help="full: whole frame at --imgsz every frame (default); window: only a zoom window around the ball (faster); focus: whole frame at 640 + ball window")
-    p.add_argument("--ball-conf", type=float, default=0.05, help="min confidence for ball detections")
+    p.add_argument("--ball-conf", type=float, default=None,
+                   help="min confidence for ball detections (default 0.05 for YOLO, 0.4 for RT-DETR)")
     p.add_argument("--device", default="auto", help="auto (default), cpu, mps (Apple Silicon) or a CUDA id like 0")
     p.add_argument("--out-video", help="write annotated video (mp4)")
     p.add_argument("--out-vtt", help="write events as WebVTT captions for a web player")
