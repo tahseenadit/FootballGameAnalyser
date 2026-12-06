@@ -151,24 +151,3 @@ def test_queue_get_upto_takes_what_is_waiting():
         return await q.get_upto(5)
 
     assert asyncio.run(go()) == [0, 1, 2]  # does not wait for 5
-
-
-def test_two_stage_pipeline_keeps_frames_in_order_and_uses_prepared_frames():
-    """Detectors with prepare / detect_prepared: the next frame is prepared while one is detected."""
-    prepared = []
-
-    class TwoStage(SimDetector):
-        def prepare(self, frame):
-            prepared.append(frame.index)
-            return frame
-
-        def detect_prepared(self, frame):
-            return self.detect(frame)
-
-    app = create_app(TwoStage, FootballConfig(team_warmup_samples=40), pipeline=True)
-    with TestClient(app).websocket_connect("/ws?delay=6&fps=10") as ws:
-        for i in range(30):
-            ws.send_bytes(message(i / FPS))
-        results = [recv(ws) for _ in range(30)]
-    assert [r["t"] for r in results] == [i / FPS for i in range(30)]
-    assert prepared == list(range(30))

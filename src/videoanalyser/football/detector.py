@@ -199,8 +199,7 @@ class ZoomDetector:
         return max(8, round(w * frac))
 
     def prepare(self, frame: Frame) -> Prepared:
-        """CPU part: pixels, window placement and enlarged crops. Can run while the model is busy
-        with the previous frame (the window then comes from the path one frame older)."""
+        """CPU part: pixels, window placement and enlarged crops."""
         bgr = np.ascontiguousarray(np.asarray(frame.image.convert("RGB"))[:, :, ::-1])
         h, w = bgr.shape[:2]
         path = self._path

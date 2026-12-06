@@ -114,14 +114,10 @@ def strategy(detector, cfg: FootballConfig) -> dict:
 
 
 def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | None = None,
-               metrics_interval_s: float = 1.0, pipeline: bool | None = None):
+               metrics_interval_s: float = 1.0):
     """Every ``metrics_interval_s`` the page also gets {"type": "metrics", ...}: CPU / memory / GPU
     sampled on a background thread, pipeline timings, queue sizes, the detection strategy and
-    this machine's configuration (0 turns it off).
-
-    ``pipeline``: prepare the next frame (decode, cut the zoom window) while the model works on
-    this one. None = on with a GPU, off on CPU, where both stages compete for the same cores
-    (measured on a 4-core CPU: 8.5 frames/s without, 6.9 with)."""
+    this machine's configuration (0 turns it off)."""
     from fastapi import FastAPI, WebSocket, WebSocketDisconnect
     from fastapi.responses import HTMLResponse
 
@@ -193,60 +189,36 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
                     "strategy": plan,
                 }, default=_to_builtin))
 
-        # Two stages so the CPU and the model overlap: while the model works on frame N, frame
-        # N+1 is decoded and its zoom window cut (from the ball's path one frame older).
-        ready: asyncio.Queue = asyncio.Queue(maxsize=1)
-        use = pipeline if pipeline is not None else getattr(detector, "device", "cpu") != "cpu"
-        prepare = getattr(detector, "prepare", None) if use else None
-        decoded = [0]
-
-        async def prepare_stage() -> None:
+        async def worker() -> None:
             while True:
                 try:
                     (data, arrived), = await queue.get_upto(1)
                 except QueueClosed:
-                    await ready.put(None)
                     return
+                busy[0] = 1
                 try:
                     c0 = time.perf_counter()
-                    frame = await asyncio.to_thread(decode_message, data, decoded[0])
-                    decoded[0] += 1
-                    prep = await asyncio.to_thread(prepare, frame) if prepare else frame
-                    item = (frame, prep, arrived, (time.perf_counter() - c0) * 1e3)
-                except Exception as e:  # a bad frame must not kill the session, and must be visible
-                    log.exception("frame failed")
-                    await send(json.dumps({"type": "error", "fatal": False, "message": f"{type(e).__name__}: {e}"}))
-                    continue
-                await ready.put(item)
-
-        async def worker() -> None:
-            while True:
-                item = await ready.get()
-                if item is None:
-                    return
-                frame, prep, arrived, decode_ms = item
-                busy[0] = 1 + ready.qsize()
-                try:
+                    frame = await asyncio.to_thread(decode_message, data, counts[0])
                     c1 = time.perf_counter()
-                    dets = await asyncio.to_thread(detector.detect_prepared if prepare else detector.detect, prep)
+                    dets = await asyncio.to_thread(detector.detect, frame)
                     c2 = time.perf_counter()
                     r = analyzer.process(frame, dets)
-                    feed_back(detector, r)  # the ball's path steers the next zoom windows
+                    feed_back(detector, r)  # the ball's path steers the next zoom window
                     counts[0] += 1
                     c3 = time.perf_counter()
                     msg = result_message(analyzer, r, (time.monotonic() - arrived) * 1000, queue.dropped,
                                          counts[0], getattr(detector, "last_window", None))
                     text = json.dumps(msg, default=_to_builtin)
                     c4 = time.perf_counter()
-                    stats.frame_done({"decode_ms": decode_ms, "detect_ms": (c2 - c1) * 1e3, **analyzer.timings,
-                                      "serialize_ms": (c4 - c3) * 1e3, "total_ms": (c4 - c1) * 1e3},
+                    stats.frame_done({"decode_ms": (c1 - c0) * 1e3, "detect_ms": (c2 - c1) * 1e3, **analyzer.timings,
+                                      "serialize_ms": (c4 - c3) * 1e3, "total_ms": (c4 - c0) * 1e3},
                                      (time.monotonic() - arrived) * 1000)
                 except Exception as e:  # a bad frame must not kill the session, and must be visible
                     log.exception("frame failed")
                     await send(json.dumps({"type": "error", "fatal": False, "message": f"{type(e).__name__}: {e}"}))
                     busy[0] = 0
                     continue
-                busy[0] = ready.qsize()
+                busy[0] = 0
                 for ev in r.events:
                     log.info("[%7.2fs] %s", ev.t, ev.text)
                 await send(text)
@@ -257,8 +229,7 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
 
         task = asyncio.create_task(worker())
         task.add_done_callback(on_worker_done)
-        prep_task = asyncio.create_task(prepare_stage())
-        prep_task.add_done_callback(on_worker_done)
+
         reporter = asyncio.create_task(report()) if metrics_interval_s else None
         try:
             while True:
@@ -269,7 +240,6 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
             pass
         finally:
             await queue.close()
-            prep_task.cancel()
             task.cancel()
             if reporter is not None:
                 reporter.cancel()
@@ -284,9 +254,6 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="videoanalyser-live", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     add_detector_args(p)
-    p.add_argument("--pipeline", choices=["auto", "on", "off"], default="auto",
-                   help="prepare the next frame while the model works on this one (auto: on with a GPU, "
-                        "off on CPU, where both compete for the same cores)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     a = p.parse_args(argv)
@@ -294,8 +261,7 @@ def main(argv: list[str] | None = None) -> int:
 
     import uvicorn
 
-    app = create_app(lambda: detector_from_args(a), FootballConfig(),
-                     pipeline={"auto": None, "on": True, "off": False}[a.pipeline])
+    app = create_app(lambda: detector_from_args(a), FootballConfig())
     print(f"\n  Open http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port} in Chrome or Edge\n")
     uvicorn.run(app, host=a.host, port=a.port, log_level="warning")
     return 0
