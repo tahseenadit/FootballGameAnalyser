@@ -79,3 +79,14 @@ def test_held_ball_can_be_ignored():
     for i in range(4, 10):  # ball lost; #5 runs through the held spot while #1 moves away
         out += det.update(i / 10, [PlayerPos(1, "A", (-5, 0)), PlayerPos(5, "B", (0.5, 0))], held)
     assert out == [] and det.frame_label == (1, "dribble")
+
+
+def test_interception_needs_the_opponent_right_on_the_ball():
+    """An opponent who is merely the closest player (1.5 m) does not intercept; at 0.3 m they do."""
+    start = [((0.4, 0), {1: ("A", (0, 0)), 5: ("B", (6, 0))})] * 3
+    near_miss = [((x, 0), {1: ("A", (0, 0)), 5: ("B", (6, 0))}) for x in (2, 3.5, 4.5, 4.5, 4.5, 4.5)]  # 1.5 m away
+    assert run(NearestLineDetector(), start + near_miss) == []
+    won = [((5.7, 0), {1: ("A", (0, 0)), 5: ("B", (6, 0))})] * 3  # 0.3 m: on the ball
+    assert run(NearestLineDetector(), start + near_miss + won) == [(EventKind.INTERCEPTION, 1, 5)]
+    assert run(NearestLineDetector(NearestThresholds(intercept_m=3.0)), start + near_miss) == [
+        (EventKind.INTERCEPTION, 1, 5)]  # the old rule: any line up to receive_m

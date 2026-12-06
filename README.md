@@ -41,9 +41,9 @@ A line goes from every player to the ball, in the team's colour, in metres on th
 
 - the **same player** keeps the shortest line: **dribble**;
 - it moves to **another player of the same colour**: **pass**;
-- it moves to **a player of the other colour**: **interception**.
+- it moves to **a player of the other colour** whose line is very short (0.5 m or less, right on the ball): **interception**. An opponent who is only the closest player, for example while a pass rolls past them, does not intercept.
 
-A new player must hold the shortest line for 2 frames, be within 3 m of the ball and have a sure team (3 agreeing jersey-colour votes). A pass or interception label stays 1 s, then turns into dribble. Teams are learned from jersey colours (k-means, 2 teams + referees).
+A new player must hold the shortest line for 2 frames, be within 3 m of the ball (0.5 m for an opponent) and have a sure team (3 agreeing jersey-colour votes). A pass or interception label stays 1 s, then turns into dribble. Teams are learned from jersey colours (k-means, 2 teams + referees).
 
 ## Options
 

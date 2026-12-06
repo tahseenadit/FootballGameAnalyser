@@ -10,6 +10,7 @@ class NearestThresholds:
     """Shortest-line rules: a line from every player to the ball, every frame."""
     touch_m: float = 1.0  # a line this short is "almost 0": the player is on the ball
     receive_m: float = 3.0  # a new shortest line must be at most this long to count as having the ball
+    intercept_m: float = 0.5  # ... and for a player of the other team, at most this long: right on the ball
     confirm_frames: int = 2  # a new shortest-line player must hold for this many frames (filters flicker)
     dribble_window_s: float = 1.0  # dribble: on the ball this long ...
     dribble_move_m: float = 1.0  # ... while the ball moved this far and the player half that
