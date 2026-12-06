@@ -109,7 +109,7 @@ def strategy(detector, cfg: FootballConfig) -> dict:
         "teams": "jersey colour k-means (3 clusters: 2 teams + referees); a team counts after 3 agreeing votes",
         "camera": "pan compensation (phase correlation)" if cfg.compensate_camera else "off",
         "events": "shortest player-to-ball line per frame: same player = dribble, same colour = pass, "
-                  "other colour = interception (new player held 2 frames, line <= 3 m, team sure)",
+                  "other colour and line <= 0.5 m = interception (new player held 2 frames, line <= 3 m, team sure)",
     }
 
 

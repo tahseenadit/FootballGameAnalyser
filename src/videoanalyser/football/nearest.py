@@ -4,7 +4,10 @@ The player with the shortest line is the one closest to the ball. Lengths are
 in metres on the pitch (camera pan removed). Comparing frames:
 
 * **Interception**: the shortest line now belongs to a player of the other
-  team than the player who had it over the previous few frames.
+  team than the player who had it over the previous few frames, and that line
+  is very short (``intercept_m``, 0.5 m): the opponent is right on the ball.
+  An opponent who is merely the closest player, e.g. while a pass rolls past
+  them, does not intercept.
 * **Dribble**: the shortest line belongs to the same player as in the
   previous frame, and it is almost 0 (``touch_m``) in both frames, while the
   ball moves with them: over the last ``dribble_window_s`` on the ball, the
@@ -88,7 +91,7 @@ class NearestLineDetector:
         c = self.carrier
         if c is not None and near.track_id == c.track_id:
             self.carrier, self._carrier_t, self._cand = near, t, None
-        elif d <= self.th.receive_m and near.sure:  # a team guess from 1-2 crops can't make an event
+        elif d <= self._reach(near) and near.sure:  # a team guess from 1-2 crops can't make an event
             n = self._cand[1] + 1 if self._cand and self._cand[0].track_id == near.track_id else 1
             self._cand = (near, n)
             if n >= self.th.confirm_frames:
@@ -99,6 +102,14 @@ class NearestLineDetector:
         self.frame_label = self._label(t, near, d)
         self.events += out
         return out
+
+    def _reach(self, near: PlayerPos) -> float:
+        """How short the line must be for ``near`` to take the ball: an opponent of the current
+        carrier must be right on it (``intercept_m``); a team-mate within ``receive_m`` will do."""
+        c = self.carrier
+        if c is not None and near.team != c.team:
+            return min(self.th.intercept_m, self.th.receive_m)
+        return self.th.receive_m
 
     def _label(self, t: float, near: PlayerPos, d: float) -> tuple[int, str] | None:
         """Shortest line moved to the same colour = pass, to the other colour = interception,
