@@ -106,6 +106,7 @@ class ZoomDetector:
     def __init__(
         self,
         weights: str = "yolo11n.pt",
+        ball_weights: str | None = None,  # model for the ball window only, e.g. yolo11s.pt; None = weights
         tracker: str = "bytetrack.yaml",
         player_conf: float = 0.25,
         ball_conf: float = 0.25,  # in the 2x window: real ball ~0.5, boots and socks mostly < 0.1
@@ -123,6 +124,11 @@ class ZoomDetector:
             raise RuntimeError("Detector needs ultralytics: pip install 'videoanalyser[football]'") from e
         self.model = YOLO(weights, task="detect")
         self.weights = weights
+        # A wider model for the ball window: on 30 zoomed test windows yolo11s found the ball in 30
+        # (median score 0.42), yolo11n in 25 (0.22). The players stay on the cheap model.
+        same = not ball_weights or ball_weights == weights
+        self.ball_model = self.model if same else YOLO(ball_weights, task="detect")
+        self.ball_weights = weights if same else ball_weights
         self.player_conf, self.ball_conf = player_conf, ball_conf
         self.people_imgsz, self.zoom, self.window_frac = people_imgsz, zoom, window_frac
         self.tiles_per_frame = tiles_per_frame
@@ -135,6 +141,11 @@ class ZoomDetector:
         self.ball_classes = [i for i, v in self.class_map.items() if v == "ball"]
         if not self.ball_classes:
             raise ValueError(f"model {weights!r} has no ball class: {names}")
+        bnames = self.ball_model.names
+        self.ball_class_map = {i: _NAME_MAP[n.lower()] for i, n in bnames.items() if n.lower() in _NAME_MAP}
+        self.ball_model_classes = [i for i, v in self.ball_class_map.items() if v == "ball"]
+        if not self.ball_model_classes:
+            raise ValueError(f"model {ball_weights!r} has no ball class: {bnames}")
         self._tracker = self._make_tracker(tracker)
         self._path = None  # BallPath from the tracker, None = lost
         self.last_window: tuple[int, int, int, int] | None = None  # ball window of the last frame
@@ -143,7 +154,8 @@ class ZoomDetector:
         log.info("detector %s on %s: players at %d px, ball in a %gx zoom window", weights, self.device,
                  people_imgsz, zoom)
         if warmup:  # surface setup problems now, not on every frame
-            self.model.predict(np.zeros((64, 64, 3), np.uint8), imgsz=64, device=self.device, verbose=False)
+            for m in {id(self.model): self.model, id(self.ball_model): self.ball_model}.values():
+                m.predict(np.zeros((64, 64, 3), np.uint8), imgsz=64, device=self.device, verbose=False)
 
     @staticmethod
     def _make_tracker(tracker: str):
@@ -157,7 +169,8 @@ class ZoomDetector:
     def describe(self) -> dict:
         """How players and the ball are found right now (performance panel)."""
         win = round(self.people_imgsz / self.zoom)
-        return {"detector": f"YOLO {self.weights}",
+        return {"detector": f"YOLO {self.weights}" + (f", ball window: YOLO {self.ball_weights}"
+                                                       if self.ball_model is not self.model else ""),
                 "device": self.device + (" (FP16)" if self.half else ""),
                 "search": f"players: whole frame at {self.people_imgsz} px; ball: {win} px window on its path, "
                           f"enlarged {self.zoom:g}x; when lost, {self.tiles_per_frame} zoomed pitch tiles per frame",
@@ -186,15 +199,16 @@ class ZoomDetector:
         crops = [cv2.resize(np.ascontiguousarray(bgr[y0:y1, x0:x1]), (out, out), interpolation=cv2.INTER_CUBIC)
                  for x0, y0, x1, y1 in windows]
         low = 0.1  # ByteTrack's low-score association uses weak person boxes too
-        if out == self.people_imgsz:  # one call for the frame and all windows
+        if self.ball_model is self.model and out == self.people_imgsz:  # one call for frame and windows
             results = self._predict([bgr, *crops], self.people_imgsz, low, list(self.class_map))
             people, balls = results[0], results[1:]
         else:
             people = self._predict([bgr], self.people_imgsz, low, list(self.class_map))[0]
-            balls = [self._predict([c], out, self.ball_conf, self.ball_classes)[0] for c in crops]
+            balls = list(self._predict(crops, out, self.ball_conf, self.ball_model_classes, self.ball_model))
         dets = [d for d in self._split(people, bgr, (0, 0), 1.0) if d.cls != "ball"]
+        cmap = self.class_map if self.ball_model is self.model else self.ball_class_map
         for res, (x0, y0, x1, y1) in zip(balls, windows):
-            dets += [d for d in self._split(res, None, (x0, y0), (x1 - x0) / out) if d.cls == "ball"]
+            dets += [d for d in self._split(res, None, (x0, y0), (x1 - x0) / out, cmap) if d.cls == "ball"]
         return dets
 
     def _next_tiles(self, frame: Frame, w: int, h: int, side: int) -> list[tuple[int, int, int, int]]:
@@ -217,11 +231,13 @@ class ZoomDetector:
         self._tile_cursor = start + n
         return [tiles[(start + i) % len(tiles)] for i in range(n)]
 
-    def _predict(self, imgs: list[np.ndarray], imgsz: int, conf: float, classes: list[int]):
-        return self.model.predict(imgs if len(imgs) > 1 else imgs[0], conf=conf, imgsz=imgsz, classes=classes,
-                                  device=self.device, **self._precision, verbose=False)
+    def _predict(self, imgs: list[np.ndarray], imgsz: int, conf: float, classes: list[int], model=None):
+        model = model or self.model
+        return model.predict(imgs if len(imgs) > 1 else imgs[0], conf=conf, imgsz=imgsz, classes=classes,
+                             device=self.device, **self._precision, verbose=False)
 
-    def _split(self, res, bgr: np.ndarray | None, offset: tuple[int, int], scale: float) -> list[Detection]:
+    def _split(self, res, bgr: np.ndarray | None, offset: tuple[int, int], scale: float,
+               class_map: dict[int, str] | None = None) -> list[Detection]:
         """Boxes of one prediction in frame coordinates (``* scale + offset``).
 
         Balls are passed through. People go through ByteTrack when ``bgr`` (the
@@ -235,7 +251,7 @@ class ZoomDetector:
         data[:, :4] *= scale
         data[:, [0, 2]] += ox
         data[:, [1, 3]] += oy
-        kinds = [self.class_map.get(int(c)) for c in data[:, 5]]
+        kinds = [(class_map or self.class_map).get(int(c)) for c in data[:, 5]]
         out: list[Detection] = []
         for row, k in zip(data, kinds):
             if k == "ball" and row[4] >= self.ball_conf:

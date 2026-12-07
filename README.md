@@ -53,6 +53,22 @@ videoanalyser-live --zoom 2 --ball-conf 0.25 --device mps --fp16
 videoanalyser-football match.mp4 --out-video labelled.mp4 --out-json events.json   # a video file
 ```
 
+### Train your own ball model on the go
+
+A wider yolo11n (its fine 80x80 layer has 256 channels instead of 64, 3.4 M weights, about 14 billion operations at 640 px) can learn the ball from the matches you watch:
+
+```bash
+videoanalyser-live --collect ~/football-data            # 1. watch as usual; ball windows are saved
+videoanalyser-train --data ~/football-data --epochs 20   # 2. when you are not watching
+videoanalyser-live --ball-weights ~/football-data/models/latest.pt   # 3. next match uses it
+```
+
+1. With `--collect`, once a second (`--collect-every`) the app saves the 2x ball window of a frame where the ball was found on its path, with labels for the ball and the players in it (YOLO format, every 10th window goes to validation). These are the app's own confident answers, so a wrong one can be taught back; you can delete bad images (and their `labels/.../*.txt`) before training.
+2. The first `videoanalyser-train` starts from yolo11n's trained weights wherever they still fit (421 of 499 tensors; the widened layer, the layers it feeds and the class outputs start fresh). Every later run continues from `models/latest.pt` (the one before is kept as `models/previous.pt`), so the model keeps improving as more matches are collected. `--fresh` starts over.
+3. `--ball-weights` uses it only for the ball window; players still come from yolo11n.
+
+Training and watching on the same 8 GB Mac would fight over the same memory and GPU and make both slow, so collect while watching and train in between. Use `--batch 4` if training runs out of memory.
+
 The page's **Delay s** field (default 6) shows the video that many seconds late with the labels in sync; 0 shows it live with labels slightly behind. **Zoom** shows the ball window (dashed) and an enlarged copy of it. **Lines** draws every player's line to the ball.
 
 ### Performance panel
