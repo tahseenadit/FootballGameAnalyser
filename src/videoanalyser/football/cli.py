@@ -17,6 +17,8 @@ from .overlay import VideoWriter, to_json, to_webvtt
 
 def add_detector_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--weights", default="yolo11n.pt", help="YOLO weights (default yolo11n.pt)")
+    p.add_argument("--ball-weights", default=None,
+                   help="a model for the ball window only, e.g. yolo11s.pt (players stay on --weights)")
     p.add_argument("--zoom", type=float, default=2.0, help="ball window enlargement (default 2)")
     p.add_argument("--ball-conf", type=float, default=0.25, help="min ball confidence in the zoomed window (default 0.25)")
     p.add_argument("--device", default="auto", help="auto (default), cpu, mps (Apple Silicon) or a CUDA id like 0")
@@ -27,7 +29,7 @@ def add_detector_args(p: argparse.ArgumentParser) -> None:
 def detector_from_args(a):
     from .detector import ZoomDetector
 
-    return ZoomDetector(a.weights, ball_conf=a.ball_conf, zoom=a.zoom, device=a.device,
+    return ZoomDetector(a.weights, ball_weights=a.ball_weights, ball_conf=a.ball_conf, zoom=a.zoom, device=a.device,
                         half=True if a.fp16 else False if a.fp32 else None)
 
 

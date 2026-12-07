@@ -49,6 +49,7 @@ A new player must hold the shortest line for 2 frames, be within 3 m of the ball
 
 ```bash
 videoanalyser-live --weights yolo11s.pt   # bigger model, same strategy
+videoanalyser-live --ball-weights yolo11s.pt   # yolo11n for players, yolo11s only for the ball window
 videoanalyser-live --zoom 2 --ball-conf 0.25 --device mps --fp16
 videoanalyser-football match.mp4 --out-video labelled.mp4 --out-json events.json   # a video file
 ```

@@ -338,3 +338,49 @@ def test_zoom_detector_maps_window_balls_back_to_the_frame(monkeypatch):
     balls = [o for o in out if o.cls == "ball"]
     assert [b.center for b in balls] == [pytest.approx((700, 250))]  # window centre, back in frame pixels
     assert [o.track_id for o in out if o.cls == "player"] == [7]
+
+
+def test_ball_window_can_use_its_own_model(monkeypatch):
+    """--ball-weights: players from the main model on the whole frame, the ball window from the other."""
+    pytest.importorskip("ultralytics")
+    import ultralytics
+
+    from videoanalyser.football import detector as det_mod
+    from videoanalyser.football.ball import BallPath
+
+    class Res:
+        def __init__(self, rows):
+            import torch
+
+            class B:
+                data = torch.tensor(rows, dtype=torch.float32).reshape(-1, 6)
+            self.boxes = B()
+
+    calls = []
+
+    class FakeYOLO:
+        names = {0: "person", 32: "sports ball"}
+
+        def __init__(self, weights, task=None):
+            self.weights = weights
+
+        def predict(self, imgs, **k):
+            imgs = imgs if isinstance(imgs, list) else [imgs]
+            calls.append((self.weights, len(imgs), k["imgsz"]))
+            if self.weights == "yolo11n.pt":
+                return [Res([[100, 100, 120, 160, 0.9, 0], [600, 300, 606, 306, 0.9, 32]])]
+            return [Res([[310, 310, 330, 330, 0.5, 32]]) for _ in imgs]
+
+    class FakeTracker:
+        def update(self, boxes, img):
+            return [[*row[:4], 7, row[4], row[5], 0] for row in boxes.data.tolist()]
+
+    monkeypatch.setattr(ultralytics, "YOLO", FakeYOLO)
+    monkeypatch.setattr(det_mod.ZoomDetector, "_make_tracker", staticmethod(lambda t: FakeTracker()))
+    d = det_mod.ZoomDetector("yolo11n.pt", ball_weights="yolo11s.pt", device="cpu", warmup=False)
+    d.hint_ball(BallPath(1.0, (700.0, 250.0), (0.0, 0.0), 0.5))
+    out = d.detect(Frame(0, 1.0, Image.new("RGB", (1280, 716))))
+    assert calls == [("yolo11n.pt", 1, 640), ("yolo11s.pt", 1, 640)]
+    assert [b.center for b in out if b.cls == "ball"] == [pytest.approx((700, 250))]  # only the window's ball
+    assert [o.track_id for o in out if o.cls == "player"] == [7]
+    assert "yolo11s.pt" in d.describe()["detector"]
