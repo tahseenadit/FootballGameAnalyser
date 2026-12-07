@@ -114,7 +114,7 @@ def strategy(detector, cfg: FootballConfig) -> dict:
 
 
 def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | None = None,
-               metrics_interval_s: float = 1.0):
+               metrics_interval_s: float = 1.0, collector=None):
     """Every ``metrics_interval_s`` the page also gets {"type": "metrics", ...}: CPU / memory / GPU
     sampled on a background thread, pipeline timings, queue sizes, the detection strategy and
     this machine's configuration (0 turns it off)."""
@@ -203,7 +203,10 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
                     dets = await asyncio.to_thread(detector.detect, frame)
                     c2 = time.perf_counter()
                     r = analyzer.process(frame, dets)
+                    window = getattr(detector, "last_window", None)  # the window this frame was searched in
                     feed_back(detector, r)  # the ball's path steers the next zoom window
+                    if collector is not None and r.ball is not None:
+                        collector.maybe_add(frame.image, frame.timestamp, window, r.ball.pixel, r.ball.observed, dets)
                     counts[0] += 1
                     c3 = time.perf_counter()
                     msg = result_message(analyzer, r, (time.monotonic() - arrived) * 1000, queue.dropped,
@@ -255,12 +258,22 @@ def main(argv: list[str] | None = None) -> int:
     add_detector_args(p)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--collect", metavar="DIR", default=None,
+                   help="save ball windows with labels to DIR for videoanalyser-train")
+    p.add_argument("--collect-every", type=float, default=1.0, metavar="S",
+                   help="at most one saved window per S seconds of video (default 1)")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    collector = None
+    if a.collect:
+        from .collect import Collector
+
+        collector = Collector(a.collect, every_s=a.collect_every, zoom=a.zoom)
+        print(f"  Collecting ball windows in {collector.root} ({collector.saved} so far)")
 
     import uvicorn
 
-    app = create_app(lambda: detector_from_args(a), FootballConfig())
+    app = create_app(lambda: detector_from_args(a), FootballConfig(), collector=collector)
     print(f"\n  Open http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port} in Chrome or Edge\n")
     uvicorn.run(app, host=a.host, port=a.port, log_level="warning")
     return 0

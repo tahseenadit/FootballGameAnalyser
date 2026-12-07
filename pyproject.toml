@@ -22,6 +22,7 @@ dev = ["pytest>=8", "pytest-asyncio>=0.23", "fastapi>=0.110", "httpx>=0.27"]
 [project.scripts]
 videoanalyser-football = "videoanalyser.football.cli:main"
 videoanalyser-live = "videoanalyser.football.live:main"
+videoanalyser-train = "videoanalyser.football.train:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
