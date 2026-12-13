@@ -90,7 +90,7 @@ class FootballAnalyzer:
             carrier = holder if holder is not None else (
                 near[0] if near is not None and near[1] <= self.cfg.nearest.receive_m else None)
             tactics = self.tactics.update(frame.timestamp, labelled, self.mapper.to_ground, self.mapper.px_per_m,
-                                          carrier)
+                                          carrier, frame_size=(frame.width, frame.height), pan=self.mapper.offset)
         t5 = clock()
         # Milliseconds per stage of the last frame, for the performance panel.
         self.timings = {"camera_ms": (t1 - t0) * 1e3, "teams_ms": (t2 - t1) * 1e3, "ball_ms": (t3 - t2) * 1e3,

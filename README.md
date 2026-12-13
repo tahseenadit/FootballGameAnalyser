@@ -47,18 +47,23 @@ A new player must hold the shortest line for 2 frames, be within 3 m of the ball
 
 ## Tactics on the video
 
-The bar under the header picks what is drawn on the video. Switch at any time; the next frame uses it, and the choice is remembered in the browser.
+The bar under the header picks what is drawn on the video, in the style of broadcast analysis graphics. Switch at any time; the next frame uses it, and the choice is remembered in the browser.
 
 | Button | What it draws |
 | --- | --- |
-| Ball lines | a line from every player to the ball; the shortest is thick |
-| Duels | around the player on the ball: a dashed 6 m circle, lines to team-mates and opponents in it, and a label: **1 v 1**, **2 v 1** (overload, green), **1 v 2** (outnumbered, orange), **Free** (nobody within 6 m), or **Boxed in by 4** when 4+ opponents within 10 m surround him (red box through them). Opponents running at him faster than 1.5 m/s get an arrow and count as pressing |
-| Team shape | each team's area (outline of its outfield players in view), length x width in metres and compact / balanced / stretched |
-| Formation | each team's lines from own goal forward (players split at gaps of 4 m or more), named 4-4-2, 4-3-3, ... when 7+ outfield players are in view |
-| Back line | each team's back line (dashed) and a vertical line through its last defender |
+| Players (on) | a ring on the grass under every player in the team's colour; the player on the ball in yellow |
+| Duels (on) | only the players in close range of the player on the ball: a dashed 4 m circle on the grass, lines to them, `#number` tags and a label: **1 v 1**, **2 v 1** (overload, green), **1 v 2** (outnumbered, orange), or **Boxed in by 4** when 4+ opponents within 7 m surround him (red box through them). Nobody within 4 m: no duel. Opponents running at him faster than 1.5 m/s get an arrow and count as pressing |
+| Team shape | the team without the ball as a see-through white block, the team on the ball as a dashed outline; length x width and compact / balanced / stretched in the corner |
+| Structure | thin lines joining each player to the team-mates nearest on the pitch; formation (4-4-2, ...) in the corner when 7+ outfield players are in view |
+| Back line | each team's back line (dashed) and its last defender |
+| Runs | dashed arrows for players running faster than 4 m/s, to where they will be in 1 s |
+| Direction | which way each team attacks |
 | Possession | share of time each team has had the ball |
+| Ball lines, Boxes | the line from every player to the ball, and the detector's boxes |
 
-Limits: everything is about the players in view, and a broadcast camera rarely shows a whole team, so a formation is often partial. Which way a team attacks is learned from which side of the other team it stands, over about 10 s; until then lines are drawn but not named. Distances come from player height with camera pan removed, so they are approximate, and across-the-pitch distances come out too short because the camera looks at the pitch at an angle. People off the pitch whose shirt matches a team can join its shape.
+Distances on the pitch: the camera looks down at the pitch at an angle, so a metre across the pitch is far fewer pixels than a metre along it. The analyser fits how tall players are against how low in the picture they stand and turns that into metres with a pinhole camera (focal length 1.6 frame widths, `TacticsConfig.focal_frac`). On a Champions League frame the centre circle came out 18.9 m wide and 19.5 m deep (real: 18.3 m). With too few players at different depths it falls back to the flat player-height scale.
+
+Limits: everything is about the players in view, and a broadcast camera rarely shows a whole team, so a formation is often partial. Which way a team attacks is learned from which side of the other team it stands, over about 10 s; until then lines are drawn but not named. People off the pitch whose shirt matches a team can join its shape.
 
 ## Options
 

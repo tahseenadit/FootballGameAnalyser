@@ -12,10 +12,21 @@ whole team, so a formation of 7 visible players is a partial one and says so.
   more (at most 4 lines): 4-4-2, 4-3-3, ... The first line is the back line; its deepest
   player is the last defender.
 * Shape: convex hull of a team, its length (along the attack direction), width and area.
-* Duel around the ball carrier: carrier + team-mates within ``duel_radius_m`` against the
-  opponents within it: 1 v 1, 2 v 1 (overload), 1 v 2 (outnumbered). Four or more opponents
-  within ``box_radius_m`` that surround the carrier (no gap wider than ``box_max_gap_deg``)
-  make a box. Opponents running at the carrier faster than ``closing_mps`` are pressing.
+* Duel: only the players in close range of the ball carrier. The carrier + team-mates within
+  ``duel_radius_m`` against the opponents within it: 1 v 1, 2 v 1 (overload), 1 v 2
+  (outnumbered); no opponent that close = no duel. Four or more opponents within
+  ``box_radius_m`` that surround the carrier (no gap wider than ``box_max_gap_deg``) make a
+  box. Opponents running at the carrier faster than ``closing_mps`` are pressing.
+* Structure: each team's players joined by a minimum spanning tree (every player to the
+  team-mates closest on the pitch), the thin lines of broadcast analysis graphics.
+* Runs: players faster than ``run_speed_mps``, with where they will be in ``run_ahead_s``.
+
+Distances on the pitch: a broadcast camera looks down at the pitch at an angle, so a metre
+across the pitch is far fewer pixels than a metre along it, and players far away are
+smaller. ``Perspective`` fits how tall players are against how far down the picture their
+feet are (h = a*y + b) and turns pixels into metres with a pinhole camera of focal length
+``focal_frac`` frame widths: depth = f*H/h, side = (x - pan)*H/h. Without enough players at
+different depths it falls back to the analyser's flat scale.
 """
 
 from __future__ import annotations
@@ -39,12 +50,18 @@ class TacticsConfig:
     compact_length_m: float = 30.0  # shorter (and narrower than compact_width_m) = compact
     compact_width_m: float = 40.0
     stretched_length_m: float = 45.0
-    duel_radius_m: float = 6.0  # who is in the duel around the ball carrier
-    box_radius_m: float = 10.0  # opponents this close can box the carrier in
+    duel_radius_m: float = 4.0  # close range of the ball carrier: who is in the duel
+    box_radius_m: float = 7.0  # opponents this close can box the carrier in
     box_min_players: int = 4
     box_max_gap_deg: float = 150.0  # they surround him when no angular gap between them is wider than this
-    pressure_radius_m: float = 5.0
+    pressure_radius_m: float = 4.0
     closing_mps: float = 1.5  # running at the carrier at least this fast = pressing
+    run_speed_mps: float = 4.0  # faster = a run, drawn as a dashed arrow
+    run_ahead_s: float = 1.0  # the arrow ends where the run will be this much later
+    focal_frac: float = 1.6  # camera focal length in frame widths (broadcast wide shot)
+    player_height_m: float = 1.8
+    perspective_min_players: int = 5
+    perspective_smoothing: float = 0.2
     direction_tau_s: float = 10.0  # smoothing of each team's attack direction
     velocity_tau_s: float = 0.3
     label_confirm_frames: int = 2  # a new duel label must hold this many frames (no flicker)
@@ -100,6 +117,87 @@ def surrounded(center: Point, others: list[Point], max_gap_deg: float) -> bool:
     return max(gaps) <= max_gap_deg
 
 
+def spanning_tree(points: list[Point]) -> list[tuple[int, int]]:
+    """Edges (i, j) of the minimum spanning tree (Prim), shortest links first."""
+    n = len(points)
+    if n < 2:
+        return []
+    inside, edges = {0}, []
+    best = {j: (math.dist(points[0], points[j]), 0) for j in range(1, n)}
+    while best:
+        j = min(best, key=lambda k: best[k][0])
+        edges.append((best.pop(j)[1], j))
+        inside.add(j)
+        for k in best:
+            d = math.dist(points[j], points[k])
+            if d < best[k][0]:
+                best[k] = (d, j)
+    return edges
+
+
+class Perspective:
+    """Pixels <-> pitch metres for a tilted broadcast camera, from player heights (see module doc)."""
+
+    def __init__(self, focal_frac: float = 1.6, player_height_m: float = 1.8, min_players: int = 5,
+                 smoothing: float = 0.2) -> None:
+        self.focal_frac, self.H, self.min_players, self.smoothing = focal_frac, player_height_m, min_players, smoothing
+        self.a = self.b = None  # h = a*y + b (feet row y -> player height in px)
+        self.f = 1.0
+        self.pan = (0.0, 0.0)
+        self._rows: tuple[float, float] | None = None
+        self._heights: list[float] | None = None
+
+    @property
+    def ready(self) -> bool:
+        return self.a is not None
+
+    def fit(self, players: list[Detection], width: int, height: int) -> bool:
+        """Update the height-vs-row line from this frame's players; False if it cannot be trusted."""
+        self.f = self.focal_frac * width
+        pts = [(d.foot[1], d.height) for d in players if d.height > 4]
+        if len(pts) < self.min_players or max(y for y, _ in pts) - min(y for y, _ in pts) < 0.15 * height:
+            return self.ready
+        a = b = None
+        for _ in range(2):  # least squares, then again without the worst outliers (crouching, cut-off boxes)
+            n = len(pts)
+            my, mh = sum(y for y, _ in pts) / n, sum(h for _, h in pts) / n
+            vy = sum((y - my) ** 2 for y, _ in pts)
+            if vy <= 0:
+                return self.ready
+            a = sum((y - my) * (h - mh) for y, h in pts) / vy
+            b = mh - a * my
+            keep = [(y, h) for y, h in pts if abs(h - (a * y + b)) <= 0.25 * max(1.0, a * y + b)]
+            if len(keep) < self.min_players or len(keep) == len(pts):
+                break
+            pts = keep
+        if a is None or a <= 0.01:  # players do not get taller lower in the picture: no usable perspective
+            return self.ready
+        rows = (0.3 * height, 0.8 * height)
+        new = (a * rows[0] + b, a * rows[1] + b)
+        if self._heights is None:
+            self._heights = list(new)
+        else:  # smooth the heights at two fixed rows, not a and b (more stable)
+            self._heights = [o + self.smoothing * (v - o) for o, v in zip(self._heights, new)]
+        self._rows = rows
+        (y1, y2), (h1, h2) = rows, self._heights
+        if h2 <= h1:
+            return self.ready
+        self.a = (h2 - h1) / (y2 - y1)
+        self.b = h1 - self.a * y1
+        return True
+
+    def _h(self, y: float) -> float:
+        return max(2.0, self.a * y + self.b)
+
+    def to_ground(self, xy: Point) -> Point:
+        h = self._h(xy[1])
+        return (xy[0] - self.pan[0]) * self.H / h, self.f * self.H / h
+
+    def to_pixel(self, g: Point) -> Point:
+        h = self.f * self.H / max(g[1], 1e-3)
+        return g[0] * h / self.H + self.pan[0], (h - self.b) / self.a
+
+
 @dataclass
 class _Player:
     id: int
@@ -114,6 +212,10 @@ class TacticsAnalyzer:
     cfg: TacticsConfig = field(default_factory=TacticsConfig)
 
     def __post_init__(self) -> None:
+        c = self.cfg
+        self.perspective = Perspective(c.focal_frac, c.player_height_m, c.perspective_min_players,
+                                       c.perspective_smoothing)
+        self._to_pixel = lambda g: g
         self._side: dict[str, float] = {}  # team -> smoothed (own centroid x - other centroid x), metres
         self._prev: dict[int, tuple[float, Point]] = {}  # id -> (t, ground)
         self._vel: dict[int, Point] = {}
@@ -155,7 +257,7 @@ class TacticsAnalyzer:
                 co = [p.ground[0] for p in players if p.team == other]
                 self._side[k] = sum(ck) / len(ck) - sum(co) / len(co)
 
-    def _team(self, team: str, players: list[_Player], px_per_m: float) -> dict:
+    def _team(self, team: str, players: list[_Player]) -> dict:
         c = self.cfg
         mine = [p for p in players if p.team == team]
         direction = self.attack_dir(team)
@@ -189,11 +291,14 @@ class TacticsAnalyzer:
             if direction:
                 deepest = min(lines[0], key=fwd)
                 out["last_defender"] = [round(v, 1) for v in deepest.pixel]
+        if len(outfield) >= 2:
+            edges = spanning_tree([p.ground for p in outfield])
+            out["links"] = [[round(v, 1) for v in (*outfield[i].pixel, *outfield[j].pixel)] for i, j in edges]
         if any(p.keeper for p in mine):
             out["keeper"] = [round(v, 1) for v in next(p for p in mine if p.keeper).pixel]
         return out
 
-    def _duel(self, carrier: _Player, players: list[_Player], px_per_m: float) -> dict:
+    def _duel(self, carrier: _Player, players: list[_Player]) -> dict | None:
         c = self.cfg
         cg = carrier.ground
 
@@ -213,10 +318,10 @@ class TacticsAnalyzer:
                     closing.append(p.id)
         boxed = len(opps) >= c.box_min_players and surrounded(cg, [p.ground for p in opps], c.box_max_gap_deg)
         att, dfn = 1 + len(mates), len(near_opps)
+        if not boxed and dfn == 0:
+            return None  # nobody in close range: no duel
         if boxed:
             label, kind = f"Boxed in by {len(opps)}", "boxed"
-        elif dfn == 0:
-            label, kind = "Free", "free"
         else:
             label = f"{att} v {dfn}"
             kind = "overload" if att > dfn else "outnumbered" if dfn > att else "even"
@@ -228,8 +333,7 @@ class TacticsAnalyzer:
             "carrier": carrier.id,
             "team": carrier.team,
             "at": [round(v, 1) for v in carrier.pixel],
-            "radius_px": round(c.duel_radius_m * px_per_m, 1),
-            "box_radius_px": round(c.box_radius_m * px_per_m, 1),
+            "ring": self._circle(cg, c.duel_radius_m),  # the close range, drawn on the grass
             "mates": [[p.id, round(p.pixel[0], 1), round(p.pixel[1], 1)] for p in mates],
             "opponents": [[p.id, round(p.pixel[0], 1), round(p.pixel[1], 1), p.id in closing] for p in near_opps],
             "box": box,
@@ -238,6 +342,21 @@ class TacticsAnalyzer:
             "raw_label": label,
             "raw_kind": kind,
         }
+
+    def _circle(self, center: Point, r: float, n: int = 32) -> list[list[float]]:
+        pts = [self._to_pixel((center[0] + r * math.cos(2 * math.pi * k / n), center[1] + r * math.sin(2 * math.pi * k / n)))
+               for k in range(n)]
+        return [[round(x, 1), round(y, 1)] for x, y in pts]
+
+    def _runs(self, players: list[_Player]) -> list[list]:
+        c, out = self.cfg, []
+        for p in players:
+            v = self._vel.get(p.id)
+            if v is None or math.hypot(*v) < c.run_speed_mps:
+                continue
+            end = self._to_pixel((p.ground[0] + v[0] * c.run_ahead_s, p.ground[1] + v[1] * c.run_ahead_s))
+            out.append([p.id, p.team, round(p.pixel[0], 1), round(p.pixel[1], 1), round(end[0], 1), round(end[1], 1)])
+        return out
 
     def _stable(self, label: tuple[str, str] | None) -> tuple[str, str] | None:
         """A new (label, kind) must repeat label_confirm_frames times before it replaces the shown one."""
@@ -253,10 +372,25 @@ class TacticsAnalyzer:
 
     # -- main ------------------------------------------------------------------------------------
     def update(self, t: float, labelled: list[tuple[Detection, str | None]], to_ground, px_per_m: float | None,
-               carrier_id: int | None) -> dict:
-        """One frame -> {"teams": {team: {...}}, "duel": {...} | None, "possession": {team: share}}."""
+               carrier_id: int | None, frame_size: tuple[int, int] | None = None,
+               pan: tuple[float, float] = (0.0, 0.0)) -> dict:
+        """One frame -> {"teams", "duel", "runs", "possession", "perspective"}.
+
+        ``to_ground`` / ``px_per_m`` / ``pan`` are the analyser's flat mapping (fallback);
+        with ``frame_size`` the camera perspective is fitted from the players' heights.
+        """
+        persp = self.perspective
+        if frame_size is not None:
+            persp.pan = pan
+            persp.fit([d for d, _ in labelled if d.is_player], *frame_size)
+        if frame_size is not None and persp.ready:
+            ground, self._to_pixel = persp.to_ground, persp.to_pixel
+        else:
+            s = px_per_m or 1.0
+            ground = to_ground
+            self._to_pixel = lambda g: (g[0] * s + pan[0], g[1] * s + pan[1])
         players = [
-            _Player(d.track_id, team, to_ground(d.foot), d.foot)
+            _Player(d.track_id, team, ground(d.foot), d.foot)
             for d, team in labelled if team is not None and d.track_id is not None
         ]
         if self._last_t is not None and carrier_id is not None and t > self._last_t:
@@ -265,13 +399,14 @@ class TacticsAnalyzer:
                 self._possession[team] += min(t - self._last_t, 1.0)
         self._update_motion(t, players)
         self._last_t = t
-        scale = px_per_m or 1.0
-        teams = {k: self._team(k, players, scale) for k in sorted({p.team for p in players})}
+        teams = {k: self._team(k, players) for k in sorted({p.team for p in players})}
         carrier = next((p for p in players if p.id == carrier_id), None)
-        duel = self._duel(carrier, players, scale) if carrier is not None else None
+        duel = self._duel(carrier, players) if carrier is not None else None
         shown = self._stable((duel["raw_label"], duel["raw_kind"]) if duel else None)
         if duel is not None:
             duel["label"], duel["kind"] = shown if shown is not None else (duel["raw_label"], duel["raw_kind"])
         total = sum(self._possession.values())
         possession = {k: round(v / total, 3) for k, v in self._possession.items()} if total > 0 else {}
-        return {"teams": teams, "duel": duel, "possession": possession}
+        return {"teams": teams, "duel": duel, "runs": self._runs(players), "possession": possession,
+                "carrier": carrier_id if carrier is not None else None,
+                "perspective": bool(frame_size is not None and persp.ready)}

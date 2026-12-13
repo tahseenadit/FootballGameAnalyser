@@ -65,12 +65,16 @@
 </header>
 <nav id="layers" aria-label="What to draw on the video">
   <span>Show on video:</span>
-  <button data-layer="ball" title="A line from every player to the ball; the shortest is thick">Ball lines</button>
-  <button data-layer="duel" title="Around the player on the ball: 1 v 1, 2 v 1, 1 v 2, or boxed in by 4+ opponents; arrows = opponents pressing">Duels</button>
-  <button data-layer="shape" title="Each team's area (outline of its outfield players in view), length x width and compact / stretched">Team shape</button>
-  <button data-layer="formation" title="Lines of players from own goal forward (4-4-2, 4-3-3...), counted on the players in view">Formation</button>
+  <button data-layer="players" title="A ring on the grass under every player in the team's colour; the player on the ball in yellow">Players</button>
+  <button data-layer="duel" title="Only the players in close range (4 m) of the player on the ball: 1 v 1, 2 v 1, 1 v 2, or boxed in by 4+ opponents">Duels</button>
+  <button data-layer="shape" title="The team without the ball as a see-through block; the team on the ball as an outline">Team shape</button>
+  <button data-layer="structure" title="Thin lines joining each player to the team-mates nearest on the pitch; formation name in the corner">Structure</button>
   <button data-layer="backline" title="Each team's back line and its last defender">Back line</button>
+  <button data-layer="runs" title="Dashed arrows for players running faster than 4 m/s, to where they will be in 1 s">Runs</button>
+  <button data-layer="direction" title="Which way each team attacks">Direction</button>
   <button data-layer="possession" title="Share of time each team has had the ball">Possession</button>
+  <button data-layer="ball" title="A line from every player to the ball; the shortest is thick">Ball lines</button>
+  <button data-layer="boxes" title="The detector's boxes around players">Boxes</button>
 </nav>
 <main>
   <div id="stage">
@@ -312,16 +316,19 @@ function drawResult(r, s) {
   ctx.lineWidth = Math.max(2, 2 * s);
   ctx.font = `${Math.round(12 * s)}px system-ui`;
   if (r.ball && layerOn("ball")) drawLines(r, s);
-  if (r.tactics) drawTactics(r.tactics, s, "under");
+  if (r.tactics) drawTactics(r.tactics, s, "under", r);
   const T1 = performance.now();
   let labelMs = 0;
   for (const p of r.players) {
     const [x1, y1, x2, y2] = p.bbox.map((v) => v * s);
-    ctx.strokeStyle = p.team ? p.color : "rgba(255,255,255,.8)";
-    ctx.lineWidth = (p.id !== null && p.id === r.holder ? 4 : 2) * Math.max(1, s / 1.5);
-    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
-    ctx.fillStyle = ctx.strokeStyle;
-    ctx.fillText(`${p.team ?? "?"}${p.id !== null ? "#" + p.id : ""}`, x1, y1 - 4);
+    const color = p.team ? p.color : "rgba(255,255,255,.8)";
+    if (layerOn("boxes")) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = (p.id !== null && p.id === r.holder ? 4 : 2) * Math.max(1, s / 1.5);
+      ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      ctx.fillStyle = color;
+      ctx.fillText(`${p.team ?? "?"}${p.id !== null ? "#" + p.id : ""}`, x1, y1 - 4);
+    }
     const L0 = performance.now();
     // a label every frame for the player with the shortest line
     if (r.label && p.id === r.label[0]) drawBoxLabel(r.label[1], (x1 + x2) / 2, y1 - 16 * s, s);
@@ -334,7 +341,7 @@ function drawResult(r, s) {
     ctx.beginPath(); ctx.arc(r.ball[0] * s, r.ball[1] * s, 9 * s, 0, Math.PI * 2); ctx.stroke();
   }
   const T3 = performance.now();
-  if (r.tactics) drawTactics(r.tactics, s, "over");
+  if (r.tactics) drawTactics(r.tactics, s, "over", r);
   const T4 = performance.now();
   drawZoom(r, s);
   pstat("tactics").add(T4 - T3);
@@ -458,20 +465,22 @@ function drawZoom(r, s) {
   ctx.strokeStyle = "#fff"; ctx.lineWidth = 3; ctx.strokeRect(dx, dy, iw, ih);
 }
 
-// ---- Tactics on the video -------------------------------------------------------------------
+// ---- Tactics on the video, in the style of broadcast analysis graphics --------------------
 // Which analyses are drawn; switch any time, the next frame uses it. Remembered in this browser.
-const LAYER_DEFAULTS = { ball: true, duel: true, shape: false, formation: false, backline: false, possession: false };
-let layers = { ...LAYER_DEFAULTS, ...JSON.parse(localStorage.getItem("layers") || "{}") };
+const LAYER_DEFAULTS = { players: true, duel: true, shape: false, structure: false, backline: false, runs: false,
+                         direction: false, possession: false, ball: false, boxes: false };
+let layers = { ...LAYER_DEFAULTS, ...JSON.parse(localStorage.getItem("layers2") || "{}") };
 const layerOn = (k) => !!layers[k];
 for (const b of document.querySelectorAll("#layers button")) {
   b.classList.toggle("on", layerOn(b.dataset.layer));
   b.onclick = () => {
     layers[b.dataset.layer] = !layers[b.dataset.layer];
     b.classList.toggle("on", layers[b.dataset.layer]);
-    localStorage.setItem("layers", JSON.stringify(layers));
+    localStorage.setItem("layers2", JSON.stringify(layers));
   };
 }
-const DUEL_COLORS = { overload: "#4cc38a", even: "#f0b429", outnumbered: "#f08a29", boxed: "#ef5b5b", free: "#63b3ed" };
+const DUEL_COLORS = { overload: "#4cc38a", even: "#f0b429", outnumbered: "#f08a29", boxed: "#ef5b5b" };
+const CARRIER = "#ffd83d";
 
 function alpha(hex, a) {
   const n = parseInt(hex.slice(1), 16);
@@ -495,84 +504,123 @@ function pill(text, cx, cy, s, bg, fg = "#111") {
   ctx.restore();
 }
 
-function arrow(x0, y0, x1, y1, s, color) {
-  const a = Math.atan2(y1 - y0, x1 - x0), L = Math.hypot(x1 - x0, y1 - y0);
-  if (L < 1) return;
-  const ex = x0 + Math.cos(a) * L * 0.55, ey = y0 + Math.sin(a) * L * 0.55, hl = 9 * s;
-  ctx.save(); ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 3 * s;
-  ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(ex, ey); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(ex, ey);
-  ctx.lineTo(ex - hl * Math.cos(a - 0.45), ey - hl * Math.sin(a - 0.45));
-  ctx.lineTo(ex - hl * Math.cos(a + 0.45), ey - hl * Math.sin(a + 0.45)); ctx.closePath(); ctx.fill();
+// A ring on the grass under a player's feet (flattened: the camera looks down at an angle).
+function groundRing(p, s, color, strong) {
+  const [x1, , x2, y2] = p.bbox.map((v) => v * s);
+  const cx = (x1 + x2) / 2, rx = Math.max(10 * s, (x2 - x1) * 0.95), ry = rx * 0.32;
+  ctx.save();
+  ctx.beginPath(); ctx.ellipse(cx, y2, rx, ry, 0, 0, Math.PI * 2);
+  ctx.fillStyle = alpha(color, strong ? 0.45 : 0.3); ctx.fill();
+  ctx.strokeStyle = strong ? color : alpha(color, 0.9); ctx.lineWidth = (strong ? 3 : 2) * s; ctx.stroke();
   ctx.restore();
 }
 
-// "under": areas and lines drawn below the player boxes; "over": labels drawn on top.
-function drawTactics(tc, s, pass) {
+// "#12" with an underline and a leader line from the player's head, like broadcast name tags.
+function tag(p, s, text) {
+  const [x1, y1, x2] = p.bbox.map((v) => v * s);
+  ctx.save();
+  ctx.font = `${Math.round(13 * s)}px system-ui`;
+  const w = ctx.measureText(text).width, x = x2 + 10 * s, y = y1 - 10 * s;
+  ctx.fillStyle = "#fff"; ctx.shadowColor = "rgba(0,0,0,.8)"; ctx.shadowBlur = 3 * s;
+  ctx.fillText(text, x + 4 * s, y - 4 * s);
+  ctx.shadowBlur = 0; ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5 * s;
+  ctx.beginPath(); ctx.moveTo((x1 + x2) / 2 + 4 * s, y1 + 2 * s); ctx.lineTo(x, y); ctx.lineTo(x + w + 8 * s, y); ctx.stroke();
+  ctx.restore();
+}
+
+function arrow(x0, y0, x1, y1, s, color, dashed) {
+  const a = Math.atan2(y1 - y0, x1 - x0), hl = 12 * s;
+  if (Math.hypot(x1 - x0, y1 - y0) < hl) return;
+  ctx.save(); ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 3.5 * s; ctx.lineCap = "round";
+  if (dashed) ctx.setLineDash([12 * s, 9 * s]);
+  const ex = x1 - hl * 0.8 * Math.cos(a), ey = y1 - hl * 0.8 * Math.sin(a);
+  ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(ex, ey); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.beginPath(); ctx.moveTo(x1, y1);
+  ctx.lineTo(x1 - hl * Math.cos(a - 0.5), y1 - hl * Math.sin(a - 0.5));
+  ctx.lineTo(x1 - hl * Math.cos(a + 0.5), y1 - hl * Math.sin(a + 0.5)); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+// "under": shapes and lines on the grass, below the players; "over": tags and labels on top.
+function drawTactics(tc, s, pass, r) {
   const col = (k) => (tc.colors && tc.colors[k]) || "#ffffff";
   const teams = Object.entries(tc.teams || {});
+  const byId = new Map(r.players.filter((p) => p.id !== null).map((p) => [p.id, p]));
+  const d = layerOn("duel") ? tc.duel : null;
+  const inDuel = new Set(d ? [...d.mates.map((m) => m[0]), ...d.opponents.map((o) => o[0])] : []);
+  const ballTeam = tc.carrier != null && byId.get(tc.carrier) ? byId.get(tc.carrier).team : null;
   if (pass === "under") {
     if (layerOn("shape")) for (const [k, t] of teams) {
       if (!t.hull || t.hull.length < 3) continue;
       path(t.hull, s, true);
-      ctx.fillStyle = alpha(col(k), 0.16); ctx.fill();
-      ctx.strokeStyle = alpha(col(k), 0.8); ctx.lineWidth = 2 * s; ctx.stroke();
+      const block = ballTeam ? k !== ballTeam : false;  // the team without the ball is the block to play through
+      ctx.fillStyle = block ? "rgba(255,255,255,0.2)" : alpha(col(k), ballTeam ? 0 : 0.12); ctx.fill();
+      ctx.strokeStyle = block ? "rgba(255,255,255,0.95)" : alpha(col(k), 0.9);
+      ctx.lineWidth = (block ? 2.5 : 2) * s; ctx.setLineDash(block ? [] : [8 * s, 6 * s]); ctx.stroke(); ctx.setLineDash([]);
     }
-    if (layerOn("formation")) for (const [k, t] of teams) for (const line of t.lines || []) {
-      ctx.strokeStyle = col(k); ctx.lineWidth = 3 * s; ctx.setLineDash([]);
-      if (line.length > 1) { path(line, s, false); ctx.stroke(); }
-      ctx.fillStyle = col(k);
-      for (const [x, y] of line) { ctx.beginPath(); ctx.arc(x * s, y * s, 5 * s, 0, Math.PI * 2); ctx.fill(); }
+    if (layerOn("structure")) for (const [k, t] of teams) for (const [ax, ay, bx, by] of t.links || []) {
+      ctx.strokeStyle = alpha(col(k), 0.95); ctx.lineWidth = 2.5 * s;
+      ctx.beginPath(); ctx.moveTo(ax * s, ay * s); ctx.lineTo(bx * s, by * s); ctx.stroke();
     }
     if (layerOn("backline")) for (const [k, t] of teams) {
-      if (!t.last_defender) continue;
-      const back = (t.lines || [])[0] || [];
-      ctx.save(); ctx.strokeStyle = col(k); ctx.lineWidth = 4 * s; ctx.setLineDash([12 * s, 8 * s]);
-      if (back.length > 1) { path(back, s, false); ctx.stroke(); }
-      const x = t.last_defender[0] * s;
-      ctx.lineWidth = 2 * s; ctx.globalAlpha = 0.8;
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, view.height); ctx.stroke();
-      ctx.restore();
+      const back = t.last_defender ? (t.lines || [])[0] || [] : [];
+      if (back.length < 2) continue;
+      ctx.save(); ctx.strokeStyle = col(k); ctx.lineWidth = 4 * s; ctx.setLineDash([14 * s, 9 * s]);
+      path(back, s, false); ctx.stroke(); ctx.restore();
     }
-    const d = tc.duel;
-    if (d && layerOn("duel")) {
-      const [cx, cy] = [d.at[0] * s, d.at[1] * s];
+    if (d) {
+      path(d.ring, s, true);
+      ctx.fillStyle = alpha(DUEL_COLORS[d.kind] || "#ffffff", 0.12); ctx.fill();
+      ctx.save(); ctx.strokeStyle = "rgba(255,255,255,.9)"; ctx.lineWidth = 2 * s; ctx.setLineDash([7 * s, 6 * s]); ctx.stroke(); ctx.restore();
       if (d.box) {
         path(d.box, s, true);
-        ctx.fillStyle = alpha(DUEL_COLORS.boxed, 0.18); ctx.fill();
-        ctx.strokeStyle = DUEL_COLORS.boxed; ctx.lineWidth = 3 * s; ctx.setLineDash([]); ctx.stroke();
+        ctx.fillStyle = "rgba(255,255,255,0.25)"; ctx.fill();
+        ctx.strokeStyle = DUEL_COLORS.boxed; ctx.lineWidth = 3 * s; ctx.stroke();
       }
-      ctx.save();
-      ctx.strokeStyle = alpha(DUEL_COLORS[d.kind] || "#ffffff", 0.9); ctx.lineWidth = 2 * s; ctx.setLineDash([6 * s, 6 * s]);
-      ctx.beginPath(); ctx.arc(cx, cy, d.radius_px * s, 0, Math.PI * 2); ctx.stroke();
-      ctx.restore();
+      const [cx, cy] = [d.at[0] * s, d.at[1] * s];
       ctx.lineWidth = 2.5 * s;
       for (const [, x, y] of d.mates) {
         ctx.strokeStyle = col(d.team); ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(x * s, y * s); ctx.stroke();
       }
-      const opp = teams.map(([k]) => k).find((k) => k !== d.team);
-      for (const [, x, y, closing] of d.opponents) {
-        if (closing) { arrow(x * s, y * s, cx, cy, s, col(opp)); continue; }
-        ctx.save(); ctx.strokeStyle = col(opp); ctx.setLineDash([5 * s, 5 * s]);
+      for (const [, x, y] of d.opponents) {
+        ctx.save(); ctx.strokeStyle = "#ffffff"; ctx.setLineDash([6 * s, 6 * s]);
         ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(x * s, y * s); ctx.stroke(); ctx.restore();
       }
     }
+    if (layerOn("players")) for (const p of r.players) {
+      if (!p.team) continue;
+      const carrier = p.id !== null && p.id === tc.carrier;
+      groundRing(p, s, carrier ? CARRIER : p.color, carrier || inDuel.has(p.id));
+    }
+    if (layerOn("runs")) for (const [, team, x0, y0, x1, y1] of tc.runs || []) arrow(x0 * s, y0 * s, x1 * s, y1 * s, s, "#ffffff", true);
+    if (d) for (const [id, x, y, closing] of d.opponents) if (closing) {
+      const p = byId.get(id);
+      if (p) arrow(x * s, y * s, x * s + (d.at[0] - x) * s * 0.6, y * s + (d.at[1] - y) * s * 0.6, s, col(p.team), false);
+    }
     return;
   }
-  // over: labels
-  if (layerOn("shape")) for (const [k, t] of teams) {
-    if (!t.hull || t.length_m === undefined) continue;
-    const top = Math.min(...t.hull.map((p) => p[1])), mx = t.hull.reduce((a, p) => a + p[0], 0) / t.hull.length;
-    pill(`${k}: ${t.style}, ${t.length_m.toFixed(0)} x ${t.width_m.toFixed(0)} m`, mx * s, top * s - 14 * s, s, col(k), "#fff");
+  // over: tags and labels
+  if (d) {
+    for (const id of [d.carrier, ...inDuel]) { const p = byId.get(id); if (p) tag(p, s, `#${id}`); }
+    const extra = d.pressing ? ` · ${d.pressing} pressing` : "";
+    const p = byId.get(d.carrier);
+    const below = p ? p.bbox[3] * s + 30 * s : d.at[1] * s + 30 * s;
+    pill(`${d.label}${extra}`, d.at[0] * s, below, s, DUEL_COLORS[d.kind] || "#fff");
   }
-  if (layerOn("formation") || layerOn("backline")) {
-    let y = 18 * s;
+  if (layerOn("backline")) for (const [, t] of teams) {
+    if (!t.last_defender || !t.line_ids || !t.lines) continue;
+    const back = t.lines[0], ids = t.line_ids[0];
+    const i = back.findIndex((pt) => pt[0] === t.last_defender[0] && pt[1] === t.last_defender[1]);
+    const p = byId.get(ids[i]);
+    if (p) tag(p, s, "last defender");
+  }
+  if (layerOn("structure") || layerOn("shape")) {
+    let y = view.height - 18 * s - 26 * s * (teams.length - 1);  // bottom left: broadcasts keep the score top left
     for (const [k, t] of teams) {
       const parts = [];
-      if (layerOn("formation")) parts.push(t.formation ? `${t.formation}` : `${t.in_view} in view`);
-      if (layerOn("backline") && t.last_defender) parts.push("dashed = back line");
-      if (!t.attack_dir) parts.push("direction not known yet");
-      else parts.push(t.attack_dir > 0 ? "attacks →" : "← attacks");
+      if (layerOn("structure")) parts.push(t.formation ? t.formation : `${t.in_view} in view`);
+      if (layerOn("shape") && t.length_m !== undefined) parts.push(`${t.style}, ${t.length_m.toFixed(0)} x ${t.width_m.toFixed(0)} m`);
       const text = `Team ${k}: ${parts.join(" · ")}`;
       ctx.save(); ctx.font = `bold ${Math.round(13 * s)}px system-ui`;
       const w = ctx.measureText(text).width + 12 * s; ctx.restore();
@@ -580,13 +628,20 @@ function drawTactics(tc, s, pass) {
       y += 26 * s;
     }
   }
-  const d = tc.duel;
-  if (d && layerOn("duel")) {
-    const extra = d.pressing ? ` · ${d.pressing} pressing` : "";
-    pill(`${d.label}${extra}`, d.at[0] * s, d.at[1] * s + 24 * s, s, DUEL_COLORS[d.kind] || "#fff");
+  if (layerOn("direction")) {
+    let y = view.height - 60 * s;
+    for (const [k, t] of teams) {
+      if (!t.attack_dir) continue;
+      const L = view.width * 0.18, cx = view.width / 2, x0 = cx - t.attack_dir * L / 2, x1 = cx + t.attack_dir * L / 2;
+      arrow(x0, y, x1, y, s, col(k), false);
+      ctx.save(); ctx.font = `bold ${Math.round(13 * s)}px system-ui`; ctx.fillStyle = "#fff"; ctx.textAlign = "center";
+      ctx.shadowColor = "rgba(0,0,0,.8)"; ctx.shadowBlur = 3 * s;
+      ctx.fillText(`Team ${k} attacks`, cx, y + 20 * s); ctx.restore();
+      y -= 44 * s;
+    }
   }
   if (layerOn("possession") && tc.possession && Object.keys(tc.possession).length) {
-    const entries = Object.entries(tc.possession), W = 320 * s, H = 22 * s, x0 = (view.width - W) / 2, y0 = view.height - H - 14 * s;
+    const entries = Object.entries(tc.possession), W = 320 * s, H = 22 * s, x0 = view.width - W - 16 * s, y0 = 16 * s;
     let x = x0;
     ctx.save(); ctx.font = `bold ${Math.round(12 * s)}px system-ui`; ctx.textBaseline = "middle"; ctx.textAlign = "center";
     for (const [k, share] of entries) {
@@ -595,7 +650,6 @@ function drawTactics(tc, s, pass) {
       x += W * share;
     }
     ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5 * s; ctx.strokeRect(x0, y0, W, H);
-    ctx.fillStyle = "#fff"; ctx.fillText("Possession", x0 + W / 2, y0 - 10 * s);
     ctx.restore();
   }
 }
