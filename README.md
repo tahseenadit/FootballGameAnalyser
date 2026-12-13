@@ -24,7 +24,7 @@ Enlarging a small window around the ball 2x did: 0.49 and 0.51 on the same two f
 
 So every frame:
 
-- a window a quarter of the frame wide (320 px of 1280), centred where the ball's path says it is now, is enlarged 2x to 640 px and searched for the ball (min confidence 0.25);
+- a window a quarter of the frame wide (320 px of 1280), centred where the ball's path says it is now, is enlarged 2x to 640 px and searched for the ball (min confidence 0.1: a blurred ball often scores 0.1-0.25, and the path gate drops what isn't the ball);
 - it goes to the model in the same call as the 640 px whole frame for the players.
 
 ### 3. The ball's path

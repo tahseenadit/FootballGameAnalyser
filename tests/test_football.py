@@ -361,3 +361,14 @@ def test_new_track_where_a_known_one_vanished_keeps_its_team():
     ImageDraw.Draw(hidden).rectangle((52, 50, 82, 90), fill=(128, 128, 128))
     renumbered = Detection("player", (52, 50, 82, 120), 0.9, 7)
     assert tc.assign(hidden, [renumbered, blue])[0] == out[0]
+
+
+def test_duel_follows_the_ball_to_the_receiver():
+    """While a pass is in the air the duel is around the player it goes to, not the passer."""
+    an = FootballAnalyzer(FootballConfig(team_warmup_samples=40))
+    carriers = {}
+    for i in range(int(4.7 * 10)):
+        t = i / 10
+        img, dets = frame_at(t)
+        carriers[round(t, 1)] = an.process(Frame(i, t, Image.fromarray(img)), dets).tactics.get("carrier")
+    assert carriers[3.5] == 1 and carriers[4.3] == 2 and carriers[4.6] == 2

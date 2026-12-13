@@ -87,10 +87,21 @@ class FootballAnalyzer:
         tactics = {}
         if self.mapper.ready:
             near = self.possession.nearest
-            carrier = holder if holder is not None else (
-                near[0] if near is not None and near[1] <= self.cfg.nearest.receive_m else None)
+            reach = self.cfg.nearest.receive_m
+            carrier = near[0] if near is not None and near[1] <= reach else None  # on the ball now
+            if carrier is None and holder is not None and ball is None:
+                carrier = holder  # ball not seen: stay with the last player on it
+            receiving = False
+            if carrier is None and ball is not None and ball.path is not None:
+                # The ball is travelling: the duel is around the player it is going to.
+                ahead = self.mapper.to_ground(ball.path.at(frame.timestamp + self.cfg.tactics.receive_ahead_s))
+                cand = [(float(np.hypot(p.ground[0] - ahead[0], p.ground[1] - ahead[1])), p.track_id) for p in positions]
+                if cand and min(cand)[0] <= reach:
+                    carrier, receiving = min(cand)[1], True
             tactics = self.tactics.update(frame.timestamp, labelled, self.mapper.to_ground, self.mapper.px_per_m,
                                           carrier, frame_size=(frame.width, frame.height), pan=self.mapper.offset)
+            if receiving and tactics.get("duel"):
+                tactics["duel"]["receiving"] = True
         t5 = clock()
         # Milliseconds per stage of the last frame, for the performance panel.
         self.timings = {"camera_ms": (t1 - t0) * 1e3, "teams_ms": (t2 - t1) * 1e3, "ball_ms": (t3 - t2) * 1e3,

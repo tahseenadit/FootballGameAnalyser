@@ -108,7 +108,7 @@ class ZoomDetector:
         weights: str = "yolo11n.pt",
         tracker: str = "bytetrack.yaml",
         player_conf: float = 0.25,
-        ball_conf: float = 0.25,  # in the 2x window: real ball ~0.5, boots and socks mostly < 0.1
+        ball_conf: float = 0.1,  # in the 2x window: a clear ball ~0.5, a blurred one 0.1-0.25; the path gate drops the rest
         people_imgsz: int = 640,  # whole frame, for the players
         zoom: float = 2.0,  # window enlargement; 3x enlarges the blur too and lets boots win
         window_frac: float = 0.25,  # window side as a share of the frame width (320 of 1280)
