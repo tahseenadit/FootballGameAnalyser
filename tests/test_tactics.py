@@ -120,3 +120,30 @@ def test_perspective_from_player_heights():
     flat = Perspective()
     same = [Detection("player", (x, y - 50, x + 20, y), 0.9, i) for i, (x, y) in enumerate([(0, 100), (0, 300), (0, 500), (0, 600), (0, 700)])]
     assert not flat.fit(same, W, H)  # no height change with depth: falls back to the flat scale
+
+
+def test_unteamed_player_pressed_against_the_carrier_is_an_opponent():
+    ta = TacticsAnalyzer(TacticsConfig(label_confirm_frames=1))
+    glued = player(90, 50.8, 25)  # boxes overlap the carrier's; no team yet (overlapping kits give no vote)
+    d = ta.update(0.0, frame([(glued, None)]), to_ground, PX, 30)["duel"]
+    assert d["label"] == "1 v 1" and d["opponents"][0][0] == 90
+    apart = player(91, 53, 25)  # no team and not touching: left out (could be the referee)
+    assert ta.update(0.1, frame([(apart, None)]), to_ground, PX, 30)["duel"] is None
+
+
+def test_perspective_is_dropped_when_the_camera_zooms():
+    p = Perspective()
+    wide = [Detection("player", (x, y - 0.2 * y, x + 20, y), 0.9, i) for i, (x, y) in
+            enumerate([(100, 200), (400, 300), (700, 420), (900, 560), (1100, 680)])]
+    assert p.fit(wide, 1280, 720)
+    close = [Detection("player", (x, y - 0.5 * y, x + 40, y), 0.9, i) for i, (x, y) in enumerate([(100, 400), (500, 420)])]
+    assert not p.fit(close, 1280, 720)  # players 2.5x taller than the model says, too few to refit: flat scale
+
+
+def test_flat_scale_still_shrinks_depth():
+    """No perspective fit (all players the same height): 1 m in depth is still fewer pixels than across."""
+    ta = TacticsAnalyzer(TacticsConfig(label_confirm_frames=1))
+    beside = [(player(90, 53, 25), "B")]  # 3 m across: in the duel
+    assert ta.update(0.0, frame(beside), to_ground, PX, 30, frame_size=(1280, 720))["duel"] is not None
+    below = [(player(90, 50, 26.5), "B")]  # 15 px lower in the picture = 5 m in depth with ratio 0.3
+    assert ta.update(0.1, frame(below), to_ground, PX, 30, frame_size=(1280, 720))["duel"] is None

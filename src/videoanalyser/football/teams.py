@@ -75,6 +75,12 @@ class TeamClassifier:
         self.other_center: np.ndarray | None = None
         self._samples: list[np.ndarray] = []
         self._votes: dict[int, Counter] = defaultdict(Counter)
+        # Where each track was last seen (frame number, feet, box height): a new track that appears
+        # where a known one just vanished is the same player after a tracker re-numbering, which
+        # happens most when players overlap, i.e. in exactly the duels where colours can't be read.
+        self._last: dict[int, tuple[int, tuple[float, float], float]] = {}
+        self._frame = 0
+        self.inherit_frames = 15
 
     @property
     def fitted(self) -> bool:
@@ -135,6 +141,11 @@ class TeamClassifier:
         self._maybe_refit()
         if self._since_fit == 0:  # just refitted: judge this frame with the new colours
             raw = {i: (self.predict_color(c) if c is not None else None) for i, c in colors.items()}
+        self._frame += 1
+        current = {d.track_id for d in players if d.track_id is not None}
+        for d in players:
+            if d.track_id is not None and d.track_id not in self._votes:
+                self._inherit(d, current)
         for i, d in enumerate(players):
             team = raw[i]
             if d.track_id is not None:
@@ -144,8 +155,25 @@ class TeamClassifier:
                 # A known team beats "no team" votes from occluded or cut-off crops.
                 known = [(n, k) for k, n in votes.items() if k is not None]
                 team = max(known)[1] if known and max(known)[0] >= votes[None] * 0.25 else None
+                if team is None and not _overlapped(d, players):
+                    team = raw[i]  # no votes yet: this frame's colour, if the crop shows one player
+                self._last[d.track_id] = (self._frame, d.foot, d.height)
             out[i] = team
+        if len(self._last) > 500:
+            self._last = {k: v for k, v in self._last.items() if self._frame - v[0] <= self.inherit_frames}
         return out
+
+    def _inherit(self, d: Detection, current: set[int]) -> None:
+        """Copy the votes of a known track that vanished right where this new one appeared."""
+        best, best_dist = None, 0.6 * d.height
+        for tid, (frame, foot, _) in self._last.items():
+            if tid in current or self._frame - frame > self.inherit_frames or not self._votes.get(tid):
+                continue
+            dist = float(np.hypot(foot[0] - d.foot[0], foot[1] - d.foot[1]))
+            if dist < best_dist:
+                best, best_dist = tid, dist
+        if best is not None:
+            self._votes[d.track_id] = Counter(self._votes[best])
 
     def _maybe_refit(self) -> None:
         self._since_fit += 1

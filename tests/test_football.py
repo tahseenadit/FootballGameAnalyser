@@ -338,3 +338,26 @@ def test_zoom_detector_maps_window_balls_back_to_the_frame(monkeypatch):
     balls = [o for o in out if o.cls == "ball"]
     assert [b.center for b in balls] == [pytest.approx((700, 250))]  # window centre, back in frame pixels
     assert [o.track_id for o in out if o.cls == "player"] == [7]
+
+
+def test_new_track_where_a_known_one_vanished_keeps_its_team():
+    """The tracker re-numbers players when they overlap; the team must not be lost in a duel."""
+    from videoanalyser.football.teams import TeamClassifier
+
+    tc = TeamClassifier(warmup=8)
+    img = Image.new("RGB", (400, 200), (40, 140, 50))
+    from PIL import ImageDraw
+
+    dr = ImageDraw.Draw(img)
+    dr.rectangle((50, 50, 80, 90), fill=(200, 30, 30))
+    dr.rectangle((250, 50, 280, 90), fill=(30, 60, 200))
+    red, blue = Detection("player", (50, 50, 80, 120), 0.9, 1), Detection("player", (250, 50, 280, 120), 0.9, 2)
+    for _ in range(6):
+        out = tc.assign(img, [red, blue])
+    assert out[0] is not None and out[0] != out[1]
+    # track 1 vanishes; track 7 appears in its place, its shirt hidden (grey): it inherits track 1's team
+    hidden = Image.new("RGB", (400, 200), (40, 140, 50))
+    ImageDraw.Draw(hidden).rectangle((250, 50, 280, 90), fill=(30, 60, 200))
+    ImageDraw.Draw(hidden).rectangle((52, 50, 82, 90), fill=(128, 128, 128))
+    renumbered = Detection("player", (52, 50, 82, 120), 0.9, 7)
+    assert tc.assign(hidden, [renumbered, blue])[0] == out[0]
