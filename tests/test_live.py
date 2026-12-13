@@ -102,6 +102,10 @@ def test_results_carry_shortest_line_and_box_label():
     assert r["nearest"] is not None and len(r["nearest"]) == 2
     kinds = {lb[1] for lb in labels if lb}
     assert {"dribble", "pass"} <= kinds
+    # tactics for the page's layers: both teams with a shape, the duel around the carrier, team colours
+    tc = r["tactics"]
+    assert set(tc["teams"]) == {"A", "B"} and set(tc["colors"]) == {"A", "B"}
+    assert len(tc["teams"]["A"]["hull"]) >= 3 and tc["duel"]["label"] and tc["possession"]
 
 
 def test_performance_metrics_are_reported():

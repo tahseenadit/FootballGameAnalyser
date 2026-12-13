@@ -23,6 +23,7 @@ from .events import Event, PlayerPos
 from .geometry import GroundMapper
 from .nearest import NearestLineDetector
 from .overlay import VideoWriter, draw_frame
+from .tactics import TacticsAnalyzer
 from .teams import TeamClassifier
 from .types import Detection
 
@@ -37,6 +38,7 @@ class FrameResult:
     events: list[Event]
     holder_id: int | None
     positions: list[PlayerPos] = field(default_factory=list)  # teamed players, pitch metres
+    tactics: dict = field(default_factory=dict)  # see tactics.py
 
 
 class FootballAnalyzer:
@@ -52,6 +54,7 @@ class FootballAnalyzer:
                                 gate_grow_mps=c.ball_gate_grow_mps)
         self.possession = NearestLineDetector(c.nearest)
         self.camera = CameraMotion() if self.cfg.compensate_camera else None
+        self.tactics = TacticsAnalyzer(c.tactics)
         self.timings: dict[str, float] = {}
         self.ball_candidates = (0, 0)
 
@@ -81,11 +84,19 @@ class FootballAnalyzer:
         events = self.possession.update(frame.timestamp, positions, ball) if self.mapper.ready else []
         holder = self.possession.holder_id
         t4 = clock()
+        tactics = {}
+        if self.mapper.ready:
+            near = self.possession.nearest
+            carrier = holder if holder is not None else (
+                near[0] if near is not None and near[1] <= self.cfg.nearest.receive_m else None)
+            tactics = self.tactics.update(frame.timestamp, labelled, self.mapper.to_ground, self.mapper.px_per_m,
+                                          carrier)
+        t5 = clock()
         # Milliseconds per stage of the last frame, for the performance panel.
         self.timings = {"camera_ms": (t1 - t0) * 1e3, "teams_ms": (t2 - t1) * 1e3, "ball_ms": (t3 - t2) * 1e3,
-                        "events_ms": (t4 - t3) * 1e3}
+                        "events_ms": (t4 - t3) * 1e3, "tactics_ms": (t5 - t4) * 1e3}
         self.ball_candidates = (len(candidates), len(balls))  # detector candidates, after the filters
-        return FrameResult(frame, labelled, ball, events, holder, positions)
+        return FrameResult(frame, labelled, ball, events, holder, positions, tactics)
 
 
 def feed_back(detector, r: FrameResult) -> None:
