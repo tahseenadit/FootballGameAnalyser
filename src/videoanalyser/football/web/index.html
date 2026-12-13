@@ -569,7 +569,7 @@ function drawTactics(tc, s, pass, r) {
       ctx.save(); ctx.strokeStyle = col(k); ctx.lineWidth = 4 * s; ctx.setLineDash([14 * s, 9 * s]);
       path(back, s, false); ctx.stroke(); ctx.restore();
     }
-    if (d) {
+    if (d && d.ring) {
       path(d.ring, s, true);
       ctx.fillStyle = alpha(DUEL_COLORS[d.kind] || "#ffffff", 0.12); ctx.fill();
       ctx.save(); ctx.strokeStyle = "rgba(255,255,255,.9)"; ctx.lineWidth = 2 * s; ctx.setLineDash([7 * s, 6 * s]); ctx.stroke(); ctx.restore();
@@ -589,9 +589,9 @@ function drawTactics(tc, s, pass, r) {
       }
     }
     if (layerOn("players")) for (const p of r.players) {
-      if (!p.team) continue;
+      if (!p.team && !inDuel.has(p.id)) continue;
       const carrier = p.id !== null && p.id === tc.carrier;
-      groundRing(p, s, carrier ? CARRIER : p.color, carrier || inDuel.has(p.id));
+      groundRing(p, s, carrier ? CARRIER : p.team ? p.color : "#ffffff", carrier || inDuel.has(p.id));
     }
     if (layerOn("runs")) for (const [, team, x0, y0, x1, y1] of tc.runs || []) arrow(x0 * s, y0 * s, x1 * s, y1 * s, s, "#ffffff", true);
     if (d) for (const [id, x, y, closing] of d.opponents) if (closing) {

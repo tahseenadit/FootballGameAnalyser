@@ -62,6 +62,7 @@ class TacticsConfig:
     player_height_m: float = 1.8
     perspective_min_players: int = 5
     perspective_smoothing: float = 0.2
+    flat_depth_ratio: float = 0.3  # without a perspective fit: pixels per metre in depth / across (camera tilt)
     direction_tau_s: float = 10.0  # smoothing of each team's attack direction
     velocity_tau_s: float = 0.3
     label_confirm_frames: int = 2  # a new duel label must hold this many frames (no flicker)
@@ -155,6 +156,10 @@ class Perspective:
         """Update the height-vs-row line from this frame's players; False if it cannot be trusted."""
         self.f = self.focal_frac * width
         pts = [(d.foot[1], d.height) for d in players if d.height > 4]
+        if self.ready and pts:  # the camera zoomed: players no longer match the model -> drop it
+            ratio = sorted(h / self._h(y) for y, h in pts)[len(pts) // 2]
+            if not 0.8 <= ratio <= 1.25:
+                self.a = self.b = self._heights = None
         if len(pts) < self.min_players or max(y for y, _ in pts) - min(y for y, _ in pts) < 0.15 * height:
             return self.ready
         a = b = None
@@ -174,8 +179,8 @@ class Perspective:
             return self.ready
         rows = (0.3 * height, 0.8 * height)
         new = (a * rows[0] + b, a * rows[1] + b)
-        if self._heights is None:
-            self._heights = list(new)
+        if self._heights is None or not all(0.8 <= v / max(o, 1e-6) <= 1.25 for o, v in zip(self._heights, new)):
+            self._heights = list(new)  # first fit, or the camera zoomed: start again rather than average
         else:  # smooth the heights at two fixed rows, not a and b (more stable)
             self._heights = [o + self.smoothing * (v - o) for o, v in zip(self._heights, new)]
         self._rows = rows
@@ -298,7 +303,8 @@ class TacticsAnalyzer:
             out["keeper"] = [round(v, 1) for v in next(p for p in mine if p.keeper).pixel]
         return out
 
-    def _duel(self, carrier: _Player, players: list[_Player]) -> dict | None:
+    def _duel(self, carrier: _Player, players: list[_Player], glued: list[_Player] = ()) -> dict | None:
+        """``glued``: players with no team yet whose box overlaps the carrier's (counted as opponents)."""
         c = self.cfg
         cg = carrier.ground
 
@@ -306,7 +312,7 @@ class TacticsAnalyzer:
             return math.dist(p.ground, cg)
 
         mates = [p for p in players if p.team == carrier.team and p.id != carrier.id and dist(p) <= c.duel_radius_m]
-        opps = [p for p in players if p.team != carrier.team and dist(p) <= c.box_radius_m]
+        opps = [p for p in players if p.team != carrier.team and dist(p) <= c.box_radius_m] + list(glued)
         near_opps = [p for p in opps if dist(p) <= c.duel_radius_m]
         closing = []
         for p in opps:
@@ -385,6 +391,13 @@ class TacticsAnalyzer:
             persp.fit([d for d, _ in labelled if d.is_player], *frame_size)
         if frame_size is not None and persp.ready:
             ground, self._to_pixel = persp.to_ground, persp.to_pixel
+        elif frame_size is not None:  # flat scale, but a metre in depth is still fewer pixels than across
+            s, k = px_per_m or 1.0, self.cfg.flat_depth_ratio
+
+            def ground(xy):
+                return (xy[0] - pan[0]) / s, (xy[1] - pan[1]) / (s * k)
+
+            self._to_pixel = lambda g: (g[0] * s + pan[0], g[1] * s * k + pan[1])
         else:
             s = px_per_m or 1.0
             ground = to_ground
@@ -401,7 +414,17 @@ class TacticsAnalyzer:
         self._last_t = t
         teams = {k: self._team(k, players) for k in sorted({p.team for p in players})}
         carrier = next((p for p in players if p.id == carrier_id), None)
-        duel = self._duel(carrier, players) if carrier is not None else None
+        duel = None
+        if carrier is not None:
+            # A player pressed against the carrier often has no team yet: overlapping kits give no
+            # colour vote, and the tracker tends to re-number players when they overlap. Someone that
+            # close to the player on the ball is an opponent (team-mates keep their distance).
+            cbox = next(d.bbox for d, _ in labelled if d.track_id == carrier_id)
+            glued = [_Player(d.track_id, "?", ground(d.foot), d.foot) for d, team in labelled
+                     if team is None and d.track_id is not None and d.track_id != carrier_id and d.is_player
+                     and min(cbox[2], d.bbox[2]) > max(cbox[0], d.bbox[0])
+                     and min(cbox[3], d.bbox[3]) > max(cbox[1], d.bbox[1])]
+            duel = self._duel(carrier, players, glued)
         shown = self._stable((duel["raw_label"], duel["raw_kind"]) if duel else None)
         if duel is not None:
             duel["label"], duel["kind"] = shown if shown is not None else (duel["raw_label"], duel["raw_kind"])
