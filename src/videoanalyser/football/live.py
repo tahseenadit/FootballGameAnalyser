@@ -91,6 +91,9 @@ def result_message(analyzer: FootballAnalyzer, r, latency_ms: float, dropped: in
         "teams_ready": teams.fitted,
         "events": [e.to_dict() for e in r.events],
         "window": [int(v) for v in window] if window else None,  # zoom region the detector analysed
+        # team shape, lines, back line, duel around the ball carrier (pixel points of this frame)
+        "tactics": {**r.tactics, "colors": {k: "#%02x%02x%02x" % teams.team_color(k) for k in r.tactics.get("teams", {})}}
+        if r.tactics else None,
         "latency_ms": round(latency_ms, 1),
         "dropped": dropped,
         "processed": processed,
@@ -110,6 +113,9 @@ def strategy(detector, cfg: FootballConfig) -> dict:
         "camera": "pan compensation (phase correlation)" if cfg.compensate_camera else "off",
         "events": "shortest player-to-ball line per frame: same player = dribble, same colour = pass, "
                   "other colour and line <= 0.5 m = interception (new player held 2 frames, line <= 3 m, team sure)",
+        "tactics": f"players in view, pitch metres: lines split at gaps >= {cfg.tactics.line_gap_m:g} m along the attack "
+                   f"direction; duel = carrier + team-mates vs opponents within {cfg.tactics.duel_radius_m:g} m; box = "
+                   f"{cfg.tactics.box_min_players}+ opponents within {cfg.tactics.box_radius_m:g} m around the carrier",
     }
 
 

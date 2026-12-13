@@ -45,6 +45,21 @@ A line goes from every player to the ball, in the team's colour, in metres on th
 
 A new player must hold the shortest line for 2 frames, be within 3 m of the ball (0.5 m for an opponent) and have a sure team (3 agreeing jersey-colour votes). A pass or interception label stays 1 s, then turns into dribble. Teams are learned from jersey colours (k-means, 2 teams + referees).
 
+## Tactics on the video
+
+The bar under the header picks what is drawn on the video. Switch at any time; the next frame uses it, and the choice is remembered in the browser.
+
+| Button | What it draws |
+| --- | --- |
+| Ball lines | a line from every player to the ball; the shortest is thick |
+| Duels | around the player on the ball: a dashed 6 m circle, lines to team-mates and opponents in it, and a label: **1 v 1**, **2 v 1** (overload, green), **1 v 2** (outnumbered, orange), **Free** (nobody within 6 m), or **Boxed in by 4** when 4+ opponents within 10 m surround him (red box through them). Opponents running at him faster than 1.5 m/s get an arrow and count as pressing |
+| Team shape | each team's area (outline of its outfield players in view), length x width in metres and compact / balanced / stretched |
+| Formation | each team's lines from own goal forward (players split at gaps of 4 m or more), named 4-4-2, 4-3-3, ... when 7+ outfield players are in view |
+| Back line | each team's back line (dashed) and a vertical line through its last defender |
+| Possession | share of time each team has had the ball |
+
+Limits: everything is about the players in view, and a broadcast camera rarely shows a whole team, so a formation is often partial. Which way a team attacks is learned from which side of the other team it stands, over about 10 s; until then lines are drawn but not named. Distances come from player height with camera pan removed, so they are approximate, and across-the-pitch distances come out too short because the camera looks at the pitch at an angle. People off the pitch whose shirt matches a team can join its shape.
+
 ## Options
 
 ```bash
@@ -53,7 +68,7 @@ videoanalyser-live --zoom 2 --ball-conf 0.25 --device mps --fp16
 videoanalyser-football match.mp4 --out-video labelled.mp4 --out-json events.json   # a video file
 ```
 
-The page's **Delay s** field (default 6) shows the video that many seconds late with the labels in sync; 0 shows it live with labels slightly behind. **Zoom** shows the ball window (dashed) and an enlarged copy of it. **Lines** draws every player's line to the ball.
+The page's **Delay s** field (default 6) shows the video that many seconds late with the labels in sync; 0 shows it live with labels slightly behind. **Zoom** shows the ball window (dashed) and an enlarged copy of it.
 
 ### Performance panel
 

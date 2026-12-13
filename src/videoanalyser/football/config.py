@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from ..config import SamplerConfig
+from .tactics import TacticsConfig
 
 
 @dataclass
@@ -43,3 +44,4 @@ class FootballConfig:
     ball_gate_m: float = 2.0
     ball_gate_grow_mps: float = 25.0
     event_display_s: float = 2.5  # how long each event label stays on screen
+    tactics: TacticsConfig = field(default_factory=TacticsConfig)
