@@ -51,6 +51,7 @@ class TacticsConfig:
     compact_width_m: float = 40.0
     stretched_length_m: float = 45.0
     duel_radius_m: float = 4.0  # close range of the ball carrier: who is in the duel
+    receive_ahead_s: float = 0.5  # ball in flight: the duel is around the player nearest where it will be this much later
     box_radius_m: float = 7.0  # opponents this close can box the carrier in
     box_min_players: int = 4
     box_max_gap_deg: float = 150.0  # they surround him when no angular gap between them is wider than this

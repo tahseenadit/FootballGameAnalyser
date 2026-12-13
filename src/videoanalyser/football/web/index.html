@@ -316,7 +316,7 @@ function drawResult(r, s) {
   ctx.lineWidth = Math.max(2, 2 * s);
   ctx.font = `${Math.round(12 * s)}px system-ui`;
   if (r.ball && layerOn("ball")) drawLines(r, s);
-  if (r.tactics) drawTactics(r.tactics, s, "under", r);
+  drawTactics(r.tactics || {}, s, "under", r);
   const T1 = performance.now();
   let labelMs = 0;
   for (const p of r.players) {
@@ -335,13 +335,14 @@ function drawResult(r, s) {
     labelMs += performance.now() - L0;
   }
   const T2 = performance.now();
+  drawBallTrail(r, s);
   if (r.ball) {
     ctx.strokeStyle = r.ball_seen ? "#ffffff" : "rgba(255,255,255,.4)";
     ctx.lineWidth = 3;
     ctx.beginPath(); ctx.arc(r.ball[0] * s, r.ball[1] * s, 9 * s, 0, Math.PI * 2); ctx.stroke();
   }
   const T3 = performance.now();
-  if (r.tactics) drawTactics(r.tactics, s, "over", r);
+  drawTactics(r.tactics || {}, s, "over", r);
   const T4 = performance.now();
   drawZoom(r, s);
   pstat("tactics").add(T4 - T3);
@@ -350,6 +351,23 @@ function drawResult(r, s) {
   pstat("labels").add(labelMs);
   pstat("circle").add(T3 - T2);
   pstat("overlay").add(performance.now() - T0);
+}
+
+// The ball's path over the last second: fading dots (seen = solid, stand-in = hollow).
+let ballTrail = [];
+function drawBallTrail(r, s) {
+  if (!ballTrail.length || ballTrail[ballTrail.length - 1].t !== r.t) {
+    if (r.ball) ballTrail.push({ t: r.t, x: r.ball[0], y: r.ball[1], seen: r.ball_seen });
+    ballTrail = ballTrail.filter((b) => r.t - b.t <= 1.0 && b.t <= r.t);
+  }
+  ctx.save();
+  for (const b of ballTrail) {
+    const a = 1 - (r.t - b.t);
+    ctx.globalAlpha = 0.25 + 0.6 * a;
+    ctx.beginPath(); ctx.arc(b.x * s, b.y * s, 3.5 * s, 0, Math.PI * 2);
+    if (b.seen) { ctx.fillStyle = "#ffffff"; ctx.fill(); } else { ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.5 * s; ctx.stroke(); }
+  }
+  ctx.restore();
 }
 
 // ---- Performance panel -------------------------------------------------------------------
@@ -589,8 +607,7 @@ function drawTactics(tc, s, pass, r) {
       }
     }
     if (layerOn("players")) for (const p of r.players) {
-      if (!p.team && !inDuel.has(p.id)) continue;
-      const carrier = p.id !== null && p.id === tc.carrier;
+      const carrier = p.id !== null && p.id === tc.carrier;  // every detected player; white = team not known yet
       groundRing(p, s, carrier ? CARRIER : p.team ? p.color : "#ffffff", carrier || inDuel.has(p.id));
     }
     if (layerOn("runs")) for (const [, team, x0, y0, x1, y1] of tc.runs || []) arrow(x0 * s, y0 * s, x1 * s, y1 * s, s, "#ffffff", true);
@@ -606,7 +623,7 @@ function drawTactics(tc, s, pass, r) {
     const extra = d.pressing ? ` · ${d.pressing} pressing` : "";
     const p = byId.get(d.carrier);
     const below = p ? p.bbox[3] * s + 30 * s : d.at[1] * s + 30 * s;
-    pill(`${d.label}${extra}`, d.at[0] * s, below, s, DUEL_COLORS[d.kind] || "#fff");
+    pill(`${d.receiving ? "Receiving: " : ""}${d.label}${extra}`, d.at[0] * s, below, s, DUEL_COLORS[d.kind] || "#fff");
   }
   if (layerOn("backline")) for (const [, t] of teams) {
     if (!t.last_defender || !t.line_ids || !t.lines) continue;
