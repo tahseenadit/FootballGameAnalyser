@@ -1,10 +1,12 @@
 import math
 
 from videoanalyser.football.tactics import (
+    Perspective,
     TacticsAnalyzer,
     TacticsConfig,
     convex_hull,
     polygon_area,
+    spanning_tree,
     split_lines,
     surrounded,
 )
@@ -58,16 +60,19 @@ def test_formation_back_line_and_direction():
 def test_duels_overload_even_and_box():
     cfg = TacticsConfig(label_confirm_frames=1)
     ta = TacticsAnalyzer(cfg)
+    # nobody in close range (4 m): no duel at all
+    assert ta.update(0.0, frame([(player(90, 56, 25), "B")]), to_ground, PX, 30)["duel"] is None
     # carrier A#30 at (50,25), team-mate A#31 is 20 m away: alone against B#90 at 3 m -> 1 v 1
     one = [(player(90, 53, 25), "B")]
     d = ta.update(0.0, frame(one), to_ground, PX, 30)["duel"]
-    assert d["label"] == "1 v 1" and d["kind"] == "even" and d["radius_px"] == 60.0
+    assert d["label"] == "1 v 1" and d["kind"] == "even"
+    assert all(abs(math.dist(pt, (500, 250)) - 40) < 0.2 for pt in d["ring"])  # 4 m close range on the grass
     # a team-mate comes within 6 m -> 2 v 1 overload
-    two = one + [(player(91, 47, 28), "A")]
+    two = one + [(player(91, 48, 27), "A")]
     d = ta.update(0.1, frame(two), to_ground, PX, 30)["duel"]
     assert d["label"] == "2 v 1" and d["kind"] == "overload" and [m[0] for m in d["mates"]] == [91]
     # four opponents around him -> boxed in, with the box drawn through them in order
-    box = [(player(90 + i, 50 + 4 * math.cos(a), 25 + 4 * math.sin(a)), "B") for i, a in enumerate((0, 1.6, 3.2, 4.8))]
+    box = [(player(90 + i, 50 + 3.5 * math.cos(a), 25 + 3.5 * math.sin(a)), "B") for i, a in enumerate((0, 1.6, 3.2, 4.8))]
     d = ta.update(0.2, frame(box), to_ground, PX, 30)["duel"]
     assert d["kind"] == "boxed" and d["label"] == "Boxed in by 4" and len(d["box"]) == 4 and d["pressure"] == 4
 
@@ -79,9 +84,9 @@ def test_pressing_opponent_and_label_needs_confirmation():
     assert d["pressing"] == 1 and d["opponents"][0][3] is True  # running at the carrier at 10 m/s
     # a different situation for one frame does not replace the shown label yet
     shown = d["label"]
-    d = ta.update(0.3, frame([(player(90, 54, 25), "B"), (player(91, 47, 28), "A")]), to_ground, PX, 30)["duel"]
+    d = ta.update(0.3, frame([(player(90, 54, 25), "B"), (player(91, 48, 27), "A")]), to_ground, PX, 30)["duel"]
     assert d["raw_label"] == "2 v 1" and d["label"] == shown
-    d = ta.update(0.4, frame([(player(90, 54, 25), "B"), (player(91, 47, 28), "A")]), to_ground, PX, 30)["duel"]
+    d = ta.update(0.4, frame([(player(90, 54, 25), "B"), (player(91, 48, 27), "A")]), to_ground, PX, 30)["duel"]
     assert d["label"] == "2 v 1"
 
 
@@ -91,3 +96,27 @@ def test_possession_share():
         ta.update(i * 0.5, frame(), to_ground, PX, 30 if i < 3 else 40)
     out = ta.update(2.0, frame(), to_ground, PX, 40)
     assert out["possession"] == {"A": 0.5, "B": 0.5}  # 1 s each
+
+
+def test_spanning_tree_links_nearest_team_mates():
+    edges = spanning_tree([(0, 0), (10, 0), (1, 0), (11, 0)])
+    assert sorted(tuple(sorted(e)) for e in edges) == [(0, 2), (1, 2), (1, 3)]
+
+
+def test_perspective_from_player_heights():
+    """Players get taller lower in the picture; depth comes out in metres, round trip is exact."""
+    f_frac, W, H = 1.6, 1280, 720
+    p = Perspective(f_frac)
+    # players are 0.2 px tall per px down the picture (h = 0.2 * y)
+    dets = [Detection("player", (x, y - 0.2 * y, x + 20, y), 0.9, i) for i, (x, y) in
+            enumerate([(100, 200), (400, 300), (700, 420), (900, 560), (1100, 680), (300, 600)])]
+    assert p.fit(dets, W, H) and abs(p.a - 0.2) < 1e-6 and abs(p.b) < 1e-6
+    near, far = p.to_ground((640, 600)), p.to_ground((640, 300))
+    assert far[1] > near[1]  # higher in the picture = further away
+    assert abs(near[1] - f_frac * W * 1.8 / 120) < 1e-6  # depth = f * H / h
+    for g in (near, far, p.to_ground((100, 450))):
+        x, y = p.to_pixel(g)
+        assert abs(p.to_ground((x, y))[0] - g[0]) < 1e-6 and abs(p.to_ground((x, y))[1] - g[1]) < 1e-6
+    flat = Perspective()
+    same = [Detection("player", (x, y - 50, x + 20, y), 0.9, i) for i, (x, y) in enumerate([(0, 100), (0, 300), (0, 500), (0, 600), (0, 700)])]
+    assert not flat.fit(same, W, H)  # no height change with depth: falls back to the flat scale
