@@ -31,10 +31,29 @@ def detector_from_args(a):
                         half=True if a.fp16 else False if a.fp32 else None)
 
 
+def add_context_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--no-context", action="store_true", help="turn off the attention model (phase, formation, pass chances)")
+    p.add_argument("--context-weights", default=None, help="your own weights from videoanalyser-context-train")
+
+
+def context_from_args(a):
+    """lookahead_s -> ContextEngine, or None when it is turned off."""
+    if a.no_context:
+        return None
+
+    def make(lookahead_s: float):
+        from .context.engine import WEIGHTS, ContextEngine
+
+        return ContextEngine(a.context_weights or WEIGHTS, lookahead_s=lookahead_s)
+
+    return make
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="videoanalyser-football", description=__doc__)
     p.add_argument("source", help="video file, camera index or stream URL")
     add_detector_args(p)
+    add_context_args(p)
     p.add_argument("--fps", type=float, default=20.0)
     p.add_argument("--width", type=int, default=1280)
     p.add_argument("--realtime", action="store_true", help="live mode: drop stale frames to stay current")
@@ -42,6 +61,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out-video", help="write annotated video (mp4)")
     p.add_argument("--out-vtt", help="write events as WebVTT captions for a web player")
     p.add_argument("--out-json", help="write events as JSON")
+    p.add_argument("--out-context", help="write phase, formation, team shape and pass chances as JSON, 5 per second")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
@@ -49,7 +69,12 @@ def main(argv: list[str] | None = None) -> int:
     detector = detector_from_args(a)
     writer = VideoWriter(a.out_video, a.fps) if a.out_video else None
     source = VideoFileSource(int(a.source) if a.source.isdigit() else a.source)
-    report = asyncio.run(run_football(source, detector, cfg, writer=writer))
+    make = context_from_args(a) if a.out_context else None
+    engine = make(3.0) if make else None  # a file: always wait for the later frames
+    report = asyncio.run(run_football(source, detector, cfg, writer=writer, context=engine))
+    if engine is not None:
+        with open(a.out_context, "w") as f:
+            json.dump(report.context, f)
     if a.out_vtt:
         with open(a.out_vtt, "w") as f:
             f.write(to_webvtt(report.events, cfg.event_display_s))

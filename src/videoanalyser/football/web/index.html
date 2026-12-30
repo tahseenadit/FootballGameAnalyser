@@ -73,6 +73,8 @@
   <button data-layer="runs" title="Dashed arrows for players running faster than 4 m/s, to where they will be in 1 s">Runs</button>
   <button data-layer="direction" title="Which way each team attacks">Direction</button>
   <button data-layer="possession" title="Share of time each team has had the ball">Possession</button>
+  <button data-layer="context" title="From the attention model: phase of play, formation of the defending team, how compact or spread each team is">Game context</button>
+  <button data-layer="passes" title="For the player on the ball: the chance that a pass to each team-mate arrives, and the opponent most in the way when it is risky">Pass chances</button>
   <button data-layer="ball" title="A line from every player to the ball; the shortest is thick">Ball lines</button>
   <button data-layer="boxes" title="The detector's boxes around players">Boxes</button>
 </nav>
@@ -130,6 +132,8 @@ const pstat = (k) => (pageStats[k] ??= new Stat());
 let lastMetrics = null;
 let last = null, banner = null, procTimes = [], ballHits = [], errorCount = 0;
 // Delayed view: captured frames (t, blob) and analysis results by frame time.
+// Game context arrives a little after the boxes of the same frame: it waits for the frames queued behind it.
+let contexts = [];
 let frames = [], results = [], pendingEvents = [], shownFrame = null, shownBitmap = null, decoding = false;
 
 function setStatus(s, isError = false) {
@@ -158,7 +162,7 @@ async function start() {
   stream.getVideoTracks()[0].addEventListener("ended", stop);
   $("hint").style.display = "none";
   $("toggle").textContent = "Stop"; $("toggle").classList.add("stop");
-  frames = []; results = []; pendingEvents = []; shownFrame = null; last = null; banner = null; pageStats = {}; lastMetrics = null;
+  frames = []; results = []; contexts = []; pendingEvents = []; shownFrame = null; last = null; banner = null; pageStats = {}; lastMetrics = null;
   // With a delay the server may build a backlog up to (most of) the delay.
   maxInFlight = S.delay > 0 ? Math.max(2, Math.round(S.delay * S.fps * 0.8)) : 2;
   rate = S.auto ? 10 : S.fps; lastSentT = -1;
@@ -232,6 +236,7 @@ function capture() {
 
 function onResult(r) {
   if (r.type === "metrics") { lastMetrics = r; renderPerf(); return; }
+  if (r.type === "context") { contexts.push(r); if (contexts.length > 300) contexts.shift(); return; }
   if (r.type === "error") { showError(r); inFlight = Math.max(0, inFlight - 1); return; }
   inFlight = Math.max(0, inFlight - 1);
   // Frames the server dropped never get a reply; resync when drops increase.
@@ -343,6 +348,7 @@ function drawResult(r, s) {
   }
   const T3 = performance.now();
   drawTactics(r.tactics || {}, s, "over", r);
+  drawContext(r, s);
   const T4 = performance.now();
   drawZoom(r, s);
   pstat("tactics").add(T4 - T3);
@@ -406,7 +412,7 @@ function renderPerf() {
       row3("Decode JPEG", st.decode_ms, ms), row3("Detect players + ball", st.detect_ms, ms),
       row3("Camera pan", st.camera_ms, ms), row3("Teams (jersey colour)", st.teams_ms, ms),
       row3("Ball (filters + tracker)", st.ball_ms, ms), row3("Events (rules)", st.events_ms, ms),
-      row3("Tactics", st.tactics_ms, ms),
+      row3("Tactics", st.tactics_ms, ms), row3("Game context (attention, up to 5 a second, beside the rest)", st.context_ms, ms),
       row3("Build message", st.serialize_ms, ms), row3("Total", st.total_ms, ms),
     ])}
     <h3>Time per frame, this page</h3>
@@ -486,7 +492,7 @@ function drawZoom(r, s) {
 // ---- Tactics on the video, in the style of broadcast analysis graphics --------------------
 // Which analyses are drawn; switch any time, the next frame uses it. Remembered in this browser.
 const LAYER_DEFAULTS = { players: true, duel: true, shape: false, structure: false, backline: false, runs: false,
-                         direction: false, possession: false, ball: false, boxes: false };
+                         direction: false, possession: false, context: true, passes: true, ball: false, boxes: false };
 let layers = { ...LAYER_DEFAULTS, ...JSON.parse(localStorage.getItem("layers2") || "{}") };
 const layerOn = (k) => !!layers[k];
 for (const b of document.querySelectorAll("#layers button")) {
@@ -668,6 +674,60 @@ function drawTactics(tc, s, pass, r) {
     }
     ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5 * s; ctx.strokeRect(x0, y0, W, H);
     ctx.restore();
+  }
+}
+
+// ---- Game context from the attention model ------------------------------------------------
+const pct = (p) => `${Math.round(100 * p)}%`;
+function drawContext(r, s) {
+  while (contexts.length > 1 && contexts[1].t <= r.t + 1e-6) contexts.shift();
+  const c = contexts[0];
+  if (!c || c.t > r.t + 1e-6 || r.t - c.t > 1) return;  // nothing for this moment (or older than 1 s)
+  const col = (k) => (r.tactics && r.tactics.colors && r.tactics.colors[k]) || "#5a6570";
+  const byId = new Map(r.players.filter((p) => p.id !== null).map((p) => [p.id, p]));
+  const feet = (p) => [(p.bbox[0] + p.bbox[2]) / 2 * s, p.bbox[3] * s];
+  if (layerOn("passes") && c.passes && r.t - c.t <= 0.5 && byId.get(c.passes.from)) {
+    const [x0, y0] = feet(byId.get(c.passes.from));
+    for (const o of c.passes.options.slice(0, 4)) {  // the four most likely receivers
+      const p = byId.get(o.to);
+      if (!p) continue;
+      const [x1, y1] = feet(p), color = o.completed >= 0.85 ? "#4cc38a" : o.completed >= 0.65 ? "#f0b429" : "#ef5b5b";
+      ctx.save(); ctx.globalAlpha = 0.85; ctx.strokeStyle = color; ctx.lineWidth = (1.5 + 3 * o.likely) * s;
+      ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke(); ctx.restore();
+      const risky = o.intercepted >= 0.15;
+      pill(`${pct(o.completed)}${risky ? ` · cut out ${pct(o.intercepted)}` : ""}`, x1, y1 + 14 * s, s * 0.9, color);
+      const q = risky && byId.get(o.threat);
+      if (q) {  // the opponent the model looks at most for this pass
+        const [ox, oy] = feet(q);
+        ctx.save(); ctx.strokeStyle = "#ef5b5b"; ctx.lineWidth = 2.5 * s; ctx.setLineDash([5 * s, 4 * s]);
+        ctx.beginPath(); ctx.ellipse(ox, oy, 22 * s, 8 * s, 0, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
+      }
+    }
+  }
+  if (!layerOn("context")) return;
+  if (!r.ball_seen && c.ball_guess && r.t - c.t <= 0.5) {
+    const [x, y] = c.ball_guess.map((v) => v * s);
+    ctx.save(); ctx.strokeStyle = "#fff"; ctx.lineWidth = 2 * s; ctx.setLineDash([4 * s, 4 * s]);
+    ctx.beginPath(); ctx.arc(x, y, 16 * s, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
+    pill("ball about here", x, y - 26 * s, s * 0.8, "rgba(0,0,0,.65)", "#fff");
+  }
+  const attack = c.attacking && Object.entries(c.attacking).sort((a, b) => b[1] - a[1])[0];
+  const lines = [];
+  for (const [k, t] of Object.entries(c.teams || {})) {
+    const on = attack && attack[0] === k && attack[1] >= 0.6, off = attack && attack[0] !== k && attack[1] >= 0.6;
+    const f = c.formation && c.formation[k], parts = [];
+    if (c.phase && on) parts.push(c.phase.attack);
+    if (c.phase && off) parts.push(c.phase.defence);
+    if (f && f.p >= 0.4) parts.push(`maybe ${f.name} (${pct(f.p)})`);  // less sure than that: not worth showing
+    parts.push(`${t.style}, about ${t.length_m} x ${t.width_m} m`);
+    lines.push([`Team ${k}${on ? " on the ball" : ""}: ${parts.join(" · ")}`, col(k)]);
+  }
+  let y = view.height - 18 * s - 26 * s * (lines.length - 1);  // bottom right; the measured numbers are bottom left
+  for (const [text, bg] of lines) {
+    ctx.save(); ctx.font = `bold ${Math.round(13 * s)}px system-ui`;
+    const w = ctx.measureText(text).width + 12 * s; ctx.restore();
+    pill(text, view.width - 12 * s - w / 2, y, s, bg, "#fff");
+    y += 26 * s;
   }
 }
 

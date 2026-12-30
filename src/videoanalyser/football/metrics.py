@@ -178,7 +178,7 @@ class PipelineStats:
 
     def __init__(self) -> None:
         self.stages = {k: Stat() for k in ("decode_ms", "detect_ms", "camera_ms", "teams_ms", "ball_ms",
-                                           "events_ms", "serialize_ms", "total_ms")}
+                                           "events_ms", "tactics_ms", "context_ms", "serialize_ms", "total_ms")}
         self.latency_ms = Stat()
         self.throughput = Stat()
         self._done: deque[float] = deque()

@@ -65,6 +65,48 @@ Distances on the pitch: the camera looks down at the pitch at an angle, so a met
 
 Limits: everything is about the players in view, and a broadcast camera rarely shows a whole team, so a formation is often partial. Which way a team attacks is learned from which side of the other team it stands, over about 10 s; until then lines are drawn but not named. People off the pitch whose shirt matches a team can join its shape.
 
+## Game context: two kinds of attention
+
+YOLO finds the boxes. A small attention model (315 k weights, runs on the CPU next to YOLO) reads what they mean. Two buttons draw its answers: **Game context** and **Pass chances**.
+
+| | Attention inside one frame | Attention across frames |
+| --- | --- | --- |
+| Looks at | every player, the ball and both teams in this frame | the same players and teams in up to 11 frames of the last 20 s, and up to 5 frames of the next 3 s |
+| Answers | who has the ball, where the ball is when YOLO misses it, how long and wide each team really is (also the players off screen): compact, balanced or spread wide | phase of play for both teams (build up / high block, create / medium block, finish / low block, transition, ...), formation of the defending team, and for each team-mate of the player on the ball: the chance a pass arrives, the chance it is cut out, and which opponent is in the way |
+
+- **The next 3 s are the frames waiting in the queue.** Boxes are sent at once, as before; the context of a frame follows when the frames behind it are analysed too. With *Delay s* at 5 or more it gets the full 3 s, with less delay fewer frames (delay minus 2 s), and with 0 only the past.
+- **Pass chances never use the later frames.** Those show how the pass ended, so the number would not be a chance any more.
+- **Player accuracy** is each player's completed / attempted passes so far, as counted by this app. A player the tracker re-numbers starts again at the average.
+
+Trained on [SkillCorner Open Data](https://github.com/SkillCorner/opendata) (MIT licence): broadcast tracking of 20 A-League matches. The numbers are from 4 matches it never saw, with only the players on screen and from the angle of a camera on the halfway line:
+
+| Question | Model | Simple rule |
+| --- | --- | --- |
+| Will the pass arrive? (chance of ranking a good pass above a failed one; 50% = guessing) | 90% | 86% from distances; SkillCorner's own model 92% |
+| Will it be intercepted? (same measure) | 89% | 84% from distances |
+| Which team-mate gets the pass | 63% | 33% nearest team-mate |
+| Phase of play (9 kinds) | 65%; 61% without the queued frames, 52% from one frame | 42% most common |
+| Formation of the defending team (12 kinds) | 43% | 35% always 4-4-2 |
+| Team length, average error | 4.3 m | 10.1 m from the players in view |
+| Ball not seen: where it is, median error | 3.8 m | 13.4 m centre of the players |
+| Ball not seen: who has it | 64% | 2% most central player |
+
+When it says 71% for a pass, 69% of those arrived. What to know:
+
+- **Formation is weak**, so the page says "maybe" and hides it below 40%. In a test through a simulated TV camera, with this app's own distance estimates, it was no better than always answering 4-4-2 (33% against 32%). The camera sees the pitch at an angle that the app cannot measure yet, and part of the team is off screen.
+- **Player accuracy hardly changes the pass chances** (90% with or without it): where players stand matters far more than a few passes of history.
+- The training matches have clean positions. In the app, boxes, teams and distances are rougher, so expect somewhat lower numbers.
+
+```bash
+videoanalyser-live --no-context                                   # without it
+videoanalyser-football match.mp4 --out-context context.json       # a video file
+git clone https://github.com/SkillCorner/opendata                 # needs Git LFS
+videoanalyser-context-train --data opendata/data/matches --work ~/context   # about 1 h on 4 CPU cores; prints the table's numbers
+videoanalyser-live --context-weights ~/context/context.pt
+```
+
+The code is in `football/context/`: `model.py` (the attentions), `engine.py` (past and queued frames), `data.py` and `train.py`. In the shipped weights the formation part was trained with the camera angle in the data and the rest before that was added; the command trains everything with it.
+
 ## Options
 
 ```bash
