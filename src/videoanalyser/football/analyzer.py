@@ -123,6 +123,7 @@ class FootballReport:
     frames_dropped: int
     events: list[Event]
     wall_time_s: float = 0.0
+    context: list[dict] = field(default_factory=list)  # see context/engine.py
 
     def to_dict(self) -> dict:
         return {
@@ -140,6 +141,7 @@ async def run_football(
     analyzer: FootballAnalyzer | None = None,
     writer: VideoWriter | None = None,
     on_event: Callable[[Event], Awaitable[None] | None] | None = None,
+    context=None,  # ContextEngine
 ) -> FootballReport:
     """sampler -> drop-oldest queue -> detector/tracker -> analyzer -> events (+ overlay video)."""
     cfg = cfg or FootballConfig()
@@ -148,6 +150,11 @@ async def run_football(
     producer = asyncio.create_task(FrameSampler(source, cfg.sampler).produce(queue))
     labels: list[tuple[str, float]] = []  # (text, visible until)
     t0 = time.monotonic()
+    judged: list[dict] = []
+
+    def judge(flush: bool = False) -> None:
+        while (snap := context.due(flush)) is not None:
+            judged.append(context.judge(snap))
 
     try:
         while True:
@@ -158,6 +165,9 @@ async def run_football(
             detections = await asyncio.to_thread(detector.detect, frame)
             r = analyzer.process(frame, detections)
             feed_back(detector, r)
+            if context is not None:
+                context.add(r, analyzer)
+                await asyncio.to_thread(judge)
             for ev in r.events:
                 log.info("[%7.2fs] %s", ev.t, ev.text)
                 labels.append((ev.text, ev.t + cfg.event_display_s))
@@ -173,10 +183,12 @@ async def run_football(
                 )
                 await asyncio.to_thread(writer.write, img)
         await producer
+        if context is not None:
+            await asyncio.to_thread(judge, True)
     finally:
         if not producer.done():
             producer.cancel()
         if writer is not None:
             writer.close()
     return FootballReport(queue.put_count, queue.dropped, list(analyzer.possession.events),
-                          time.monotonic() - t0)
+                          time.monotonic() - t0, judged)

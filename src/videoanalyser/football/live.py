@@ -7,7 +7,8 @@ recorded or stored.
 Wire format, browser -> server (binary): 8-byte little-endian float64
 timestamp in seconds since sharing started, then the JPEG bytes.
 Server -> browser (JSON): {"type": "result", "t", "w", "h", "players", "ball",
-"holder", "events", "latency_ms", "dropped", "processed"}.
+"holder", "events", "latency_ms", "dropped", "processed"}, and up to 5 times
+a second {"type": "context", "t", "phase", "formation", "teams", "passes", ...} from the attention model.
 
 Real time: each connection has a drop-oldest queue of size 1, so if detection
 is slower than the frame rate the server always works on the newest frame.
@@ -120,10 +121,13 @@ def strategy(detector, cfg: FootballConfig) -> dict:
 
 
 def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | None = None,
-               metrics_interval_s: float = 1.0):
+               metrics_interval_s: float = 1.0, context_factory: Callable[[float], object] | None = None):
     """Every ``metrics_interval_s`` the page also gets {"type": "metrics", ...}: CPU / memory / GPU
     sampled on a background thread, pipeline timings, queue sizes, the detection strategy and
-    this machine's configuration (0 turns it off)."""
+    this machine's configuration (0 turns it off).
+
+    ``context_factory(lookahead_s)`` makes a ``ContextEngine``; its answers go to the page as
+    {"type": "context", "t": ...} messages, a little after the boxes of the same frame."""
     from fastapi import FastAPI, WebSocket, WebSocketDisconnect
     from fastapi.responses import HTMLResponse
 
@@ -161,6 +165,16 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
             return
         analyzer = FootballAnalyzer(cfg)
         send_lock = asyncio.Lock()
+        delay = _num(socket.query_params.get("delay"), 0.0)
+        engine = None
+        if context_factory is not None:
+            from .context.engine import lookahead_for
+
+            try:
+                engine = await asyncio.to_thread(context_factory, lookahead_for(delay))
+            except Exception as e:  # noqa: BLE001 - boxes and labels work without it
+                log.warning("game context is off: %r", e)
+        new_frame = asyncio.Event()
 
         async def send(text: str) -> None:
             async with send_lock:
@@ -168,7 +182,6 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
 
         # Live (delay 0): keep only the newest frame. Delayed view: the page shows the video
         # `delay` seconds late, so the server can work through a backlog of that length.
-        delay = _num(socket.query_params.get("delay"), 0.0)
         fps = _num(socket.query_params.get("fps"), 10.0)
         queue: DropOldestQueue[tuple[bytes, float]] = DropOldestQueue(max(1, int(delay * fps * 0.8)))
         received = 0
@@ -177,6 +190,9 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
         counts = [0]  # frames analysed and sent
         mon = await asyncio.to_thread(get_monitor)
         plan = strategy(detector, cfg)
+        if engine is not None:
+            plan["game context"] = (f"attention inside each frame, then over up to 20 s of past frames and "
+                                    f"{engine.lookahead_s:g} s of queued frames; pass chances use the past only")
 
         async def report() -> None:
             """Sends the performance numbers; reads snapshots only, never measures on the analysis path."""
@@ -225,9 +241,27 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
                     busy[0] = 0
                     continue
                 busy[0] = 0
+                if engine is not None:
+                    engine.add(r, analyzer)
+                    new_frame.set()
                 for ev in r.events:
                     log.info("[%7.2fs] %s", ev.t, ev.text)
                 await send(text)
+
+        async def context_worker() -> None:
+            """Judges frames once the frames behind them in the queue are analysed too; never holds up the boxes."""
+            while True:
+                await new_frame.wait()
+                new_frame.clear()
+                while (snap := engine.due()) is not None:
+                    try:
+                        window = engine.window(snap)  # here, not in the thread: every new frame changes the history
+                        answer = await asyncio.to_thread(engine.judge, snap, window)
+                    except Exception:  # noqa: BLE001
+                        log.exception("game context failed on a frame")
+                        continue
+                    stats.stages["context_ms"].add(engine.last_ms)
+                    await send(json.dumps({"type": "context", **answer}, default=_to_builtin))
 
         def on_worker_done(t: asyncio.Task) -> None:
             if not t.cancelled() and t.exception() is not None:
@@ -235,6 +269,9 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
 
         task = asyncio.create_task(worker())
         task.add_done_callback(on_worker_done)
+        judge = asyncio.create_task(context_worker()) if engine is not None else None
+        if judge is not None:
+            judge.add_done_callback(on_worker_done)
         reporter = asyncio.create_task(report()) if metrics_interval_s else None
         try:
             while True:
@@ -246,6 +283,8 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
         finally:
             await queue.close()
             task.cancel()
+            if judge is not None:
+                judge.cancel()
             if reporter is not None:
                 reporter.cancel()
             log.info("viewer left: %d frames received, %d dropped", received, queue.dropped)
@@ -254,11 +293,12 @@ def create_app(detector_factory: Callable[[], Detector], cfg: FootballConfig | N
 
 
 def main(argv: list[str] | None = None) -> int:
-    from .cli import add_detector_args, detector_from_args
+    from .cli import add_context_args, add_detector_args, context_from_args, detector_from_args
 
     p = argparse.ArgumentParser(prog="videoanalyser-live", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     add_detector_args(p)
+    add_context_args(p)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     a = p.parse_args(argv)
@@ -266,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
 
     import uvicorn
 
-    app = create_app(lambda: detector_from_args(a), FootballConfig())
+    app = create_app(lambda: detector_from_args(a), FootballConfig(), context_factory=context_from_args(a))
     print(f"\n  Open http://{'localhost' if a.host in ('127.0.0.1', '0.0.0.0') else a.host}:{a.port} in Chrome or Edge\n")
     uvicorn.run(app, host=a.host, port=a.port, log_level="warning")
     return 0
